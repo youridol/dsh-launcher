@@ -63,14 +63,75 @@ pub struct ProcessManager {
     /// 说明是持久性问题（数据/插件/版本兼容），继续重启只会无限循环 + 淹没日志。
     pending_restart_requested: Arc<AtomicBool>,
     pending_restart_count: Arc<AtomicU32>,
+    /// 上一轮启动健康审查的签名（`None` = 尚未审查）。
+    /// 本轮签名与它相同 → 同一持久性成因，立即停止自动重启（不再消耗上限）。
+    last_inactive_signature: Arc<Mutex<Option<String>>>,
+    /// 本轮启动的审查结果（供对账线程消费；请求位置位时必为 `Some`）
+    pending_inactive_report: Arc<Mutex<Option<InactiveReport>>>,
     /// 生命周期操作互斥锁：保证同一时刻只有一个 start/stop/restart 在执行
     /// （防止多线程并发调用导致双进程/双杀竞态）
     op_lock: Mutex<()>,
 }
 
-/// 启动健康审查（P0-1）：pending 自动重启的生命周期累计上限。
-/// 每轮启动最多触发一次；连续命中即持久性问题，交由用户处置。
+/// 启动健康审查：**每次会话**允许的 pending 自动重启总数（硬性防死循环）。
+/// 与「同因即停」配合：同因不会再重启，本上限只防「每轮换一个新成因」的极端情形。
 const MAX_PENDING_AUTO_RESTARTS: u32 = 3;
+
+/// pending 自动重启的动作决策（纯函数，便于单测直接覆盖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingRestartAction {
+    /// 允许重启一次
+    Restart,
+    /// 与上轮同因（第二次出现）→ 持久性故障，重启无效，停止并归因
+    PersistentAfterRestart,
+    /// 本次会话重启总数已达上限 → 停止并归因
+    Exhausted,
+    /// 没有成因信息（读不到 stderr）→ 不重启（避免无依据地循环）
+    Unknown,
+}
+
+/// 纯函数：根据「是否与上轮同因 / 是否存在签名 / 已执行重启次数」给出动作。
+///
+/// 顺序很关键：「同因」优先于「次数上限」——否则同一成因会白白跑满 3 次重启
+/// （2026-09-22 现场：mnemon 与 dsh 0.1.7 不兼容，连续 4 轮重启全部命中同一签名）。
+pub fn pending_restart_decision(
+    same_as_last: bool,
+    has_signature: bool,
+    restarts_done: u32,
+) -> PendingRestartAction {
+    if !has_signature {
+        return PendingRestartAction::Unknown;
+    }
+    if same_as_last {
+        return PendingRestartAction::PersistentAfterRestart;
+    }
+    if restarts_done >= MAX_PENDING_AUTO_RESTARTS {
+        return PendingRestartAction::Exhausted;
+    }
+    PendingRestartAction::Restart
+}
+
+/// 单轮启动的「未激活条目」审查结果（v0.9.12 重构）。
+///
+/// 为什么必须携带 `signature`：修复前本审查只有「命中/未命中」一个布尔量，
+/// 无法区分**瞬时**故障（强杀残留、pnpm 中间态——一次干净重启即恢复）与
+/// **持久**故障（第三方插件与当前 dsh 版本 API 不兼容——重启任意次都不会好）。
+/// 2026-09-22 现场：`dsh-mnemon@0.5.12` 在 dsh 0.1.7-alpha.1 下抛
+/// `TypeError: ctx.settings.register is not a function`，启动器连续重启 3 次全部命中
+/// 同一签名，却仍按瞬时机制定期重试 → 用户看到「功能反复重启」。
+/// 签名让下一轮启动可以判定「与上轮同因」并立即停止重试。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InactiveReport {
+    /// 明细摘要（汇总行 + 条目行，最多 `INACTIVE_DETAIL_MAX` 行）
+    pub summary: String,
+    /// 归因线索：明细里第一条「条目级错误」文本（如 TypeError/Error 行）
+    pub cause: Option<String>,
+    /// 与上轮启动比较用的稳定签名（见 `inactive_signature`）
+    pub signature: String,
+}
+
+/// 明细摘要保留的条目行上限（防淹没日志；dsh 汇总行已给出总数）
+const INACTIVE_DETAIL_MAX: usize = 16;
 
 /// 取锁并容忍中毒：与仓库其它模块（`commands/config.rs`、`plugin/managed.rs`、
 /// `plugin/mod.rs` 的 `in_flight`）的 `unwrap_or_else(|e| e.into_inner())` 语义一致。
@@ -97,6 +158,8 @@ impl ProcessManager {
             starting_port_conflict_logged: AtomicBool::new(false),
             pending_restart_requested: Arc::new(AtomicBool::new(false)),
             pending_restart_count: Arc::new(AtomicU32::new(0)),
+            last_inactive_signature: Arc::new(Mutex::new(None)),
+            pending_inactive_report: Arc::new(Mutex::new(None)),
             op_lock: Mutex::new(()),
         }
     }
@@ -407,9 +470,11 @@ impl ProcessManager {
         self.stopping.store(false, Ordering::SeqCst);
         // 新一轮启动：复位"端口冲突已告警"标志（见结构体字段注释）
         self.starting_port_conflict_logged.store(false, Ordering::SeqCst);
-        // 新一轮启动：复位"pending 自动重启"请求位（count 生命周期累计，不复位，
-        // 见结构体字段注释）
+        // 新一轮启动：复位"pending 自动重启"请求位。
+        // v0.9.12：count 改为「连续同类」计数（上一轮签名不同即归零，见
+        // `consume_pending_restart_request`），不再是无条件生命周期累计。
         self.pending_restart_requested.store(false, Ordering::SeqCst);
+        *lock_or_recover(&self.pending_inactive_report) = None;
         // v0.5.4（启动时序修复）：清空**上一轮** dsh 的 token 内存与缓存。
         // 此前 start 不清 last-web-url 缓存：冷启动/异常退出后重启时旧缓存残留，
         // 前端 waitForWebUrl 经 get_web_url 兜底读到旧 token 秒回 → 内嵌窗口在
@@ -660,6 +725,7 @@ impl ProcessManager {
         let status_arc = Arc::clone(&self.status);
         let pid_arc = Arc::clone(&self.pid);
         let restart_request = Arc::clone(&self.pending_restart_requested);
+        let report_slot = Arc::clone(&self.pending_inactive_report);
         thread::spawn(move || {
             // 最多等 8 秒（dsh 冷启动 + 插件加载）——仅用于快速识别"启动即崩"
             let deadline = Instant::now() + Duration::from_secs(8);
@@ -687,16 +753,22 @@ impl ProcessManager {
                     // 宽限期内用户可能已停止/重启：仅当本实例仍被托管时才审查。
                     let still_owner = { *lock_or_recover(&pid_arc) == pid };
                     if still_owner {
-                        if let Some(summary) = stderr_inactive_entries_summary() {
+                        if let Some(report) = inactive_entries_report() {
+                            // 日志文案不再预设「重启一次」：重启是否执行、是否有效由
+                            // 对账线程按签名判定（同因 => 持久性故障，不重启；
+                            // 见 consume_pending_restart_request）。误导性文案会让用户以
+                            // 为启动器在正常修复，从而不去看插件错在哪里。
                             logger.log(
                                 LogSource::Launcher,
                                 LogLevel::Error,
                                 &format!(
-                                    "启动健康审查：dsh 报告存在未激活条目，部分功能（如 Sessions/工作区）将不可用；请求自动重启一次。明细：\n{summary}"
+                                    "启动健康审查：dsh 报告存在未激活条目，部分功能（如 Sessions/工作区）将不可用。明细：\n{}",
+                                    report.summary
                                 ),
                             );
                             // 只置请求位；执行在对账线程（Arc<Self> 持有者）里完成，
                             // 探活线程本身无法直接调用 restart（&self 不能 move 进线程）。
+                            *lock_or_recover(&report_slot) = Some(report);
                             restart_request.store(true, Ordering::SeqCst);
                         }
                     }
@@ -839,30 +911,54 @@ impl ProcessManager {
         });
     }
 
-    /// 消费「pending 自动重启」请求（只执行一次，防循环，v0.9.6 P0-1）。
+    /// 消费「pending 自动重启」请求（防循环，v0.9.6 P0-1；v0.9.12 签名化）。
     ///
-    /// pending（entries did not activate）的实测成因（2026-09-16 审计）是上一实例
-    /// 被强杀后的残留状态 + 安装期 pnpm 中间态，一次干净重启即可恢复；若重启后
-    /// 仍 pending，则为持久性问题（数据/插件/版本兼容），交由用户在日志/插件面板
-    /// 处置，不再重试。
+    /// 判据分层（2026-09-22 现场：dsh-mnemon 与 dsh 0.1.7 不兼容导致每轮启动都 pending）：
+    /// 1. **与上轮同因**（签名相同）→ 持久性故障（插件↔dsh 版本不兼容 / 数据损坏），
+    ///    重启不可能修复：立即归因并把可执行的处置写进日志，**不重启**。
+    ///    这就是「功能反复重启」的修复点：旧实现会把同一成因的 3 次重启全部跑完。
+    /// 2. **换了成因**（签名不同）→ 可能是上一轮重启引入的新问题，允许再试一次。
+    /// 3. **本次会话重启总数达上限**（防「每轮都换一个新成因」的极端情形）→ 停止并归因。
+    /// 4. 读不到 stderr（无签名）→ 不重启也不消耗计数，只提示。
+    ///
+    /// 决策本身抽为纯函数 [`pending_restart_decision`] 以便单测直接覆盖。
     fn consume_pending_restart_request(self: &Arc<Self>) {
         if !self.pending_restart_requested.swap(false, Ordering::SeqCst) {
             return;
         }
-        // 生命周期累计上限（不复位）：防「重启后仍 pending → 再重启」的无限循环。
-        // 实测一次干净重启即可恢复（成因为强杀残留 + pnpm 中间态）；连续多轮命中
-        // 即持久性问题（数据/插件/版本），应交由用户处置。
-        let count = self.pending_restart_count.fetch_add(1, Ordering::SeqCst);
-        if count >= MAX_PENDING_AUTO_RESTARTS {
-            self.logger.log(
-                LogSource::Launcher,
-                LogLevel::Error,
-                &format!(
-                    "pending 自动重启已达上限（{MAX_PENDING_AUTO_RESTARTS} 次，本次启动仍存在未激活条目），                     不再自动重启。请按日志中 did not activate 明细排查：插件面板禁用可疑插件，                     或在版本管理重装 dsh"
-                ),
-            );
-            return;
+        let report = lock_or_recover(&self.pending_inactive_report).take();
+        let signature = report.as_ref().map(|report| report.signature.clone());
+        // 是否与上轮同因（签名完全相同）
+        let same_as_last = match (&signature, &*lock_or_recover(&self.last_inactive_signature)) {
+            (Some(now), Some(previous)) => now == previous,
+            _ => false,
+        };
+        // 本次会话已执行的重启次数（绝不复位）：硬性防死循环。
+        let restarts = self.pending_restart_count.load(Ordering::SeqCst);
+        let decision = pending_restart_decision(same_as_last, signature.is_some(), restarts);
+        if let Some(signature) = &signature {
+            *lock_or_recover(&self.last_inactive_signature) = Some(signature.clone());
         }
+        match decision {
+            PendingRestartAction::PersistentAfterRestart => {
+                self.report_inactive(report.clone(), false);
+                return;
+            }
+            PendingRestartAction::Exhausted => {
+                self.report_inactive(report.clone(), true);
+                return;
+            }
+            PendingRestartAction::Unknown => {
+                self.logger.log(
+                    LogSource::Launcher,
+                    LogLevel::Warn,
+                    "启动健康审查命中未激活条目，但未能读取 dsh stderr 明细；不触发自动重启（避免无依据地反复重启），请查看 dsh 日志排查",
+                );
+                return;
+            }
+            PendingRestartAction::Restart => {}
+        }
+        let attempt = self.pending_restart_count.fetch_add(1, Ordering::SeqCst) + 1;
         let me = Arc::clone(self);
         // 独立线程：restart 内部优雅等待最长 10s，不能阻塞对账循环。
         thread::spawn(move || match me.restart() {
@@ -870,8 +966,7 @@ impl ProcessManager {
                 LogSource::Launcher,
                 LogLevel::Info,
                 &format!(
-                    "pending 自动重启完成（第 {}/{} 次）；若 UI 仍缺功能请查看日志中的 did not activate 明细",
-                    count + 1, MAX_PENDING_AUTO_RESTARTS
+                    "pending 自动重启完成（第 {attempt}/{MAX_PENDING_AUTO_RESTARTS} 次）；若同类条目再次出现，将判定为持久性故障并停止重试"
                 ),
             ),
             Err(e) => me.logger.log(
@@ -880,6 +975,66 @@ impl ProcessManager {
                 &format!("pending 自动重启失败（请手动重启 dsh）: {e}"),
             ),
         });
+    }
+
+    /// 输出未激活条目的**归因**与可执行处置（v0.9.12）。
+    ///
+    /// 为何必须归因：修复前这里只有一句「已达上限，请按日志排查」，用户既不知道
+    /// 是哪个插件、也不知道该升级还是该禁用（2026-09-22 现场：真因是
+    /// `dsh-mnemon` 调用了 dsh 0.1.7 已移除的 `ctx.settings.register`）。
+    /// 归因复用启动崩溃路径的同一套注册表匹配（`plugin::handle_boot_failure`），
+    /// 保证「端口正常但条目 pending」与「进程崩溃」两条路径的排查体验一致。
+    ///
+    /// `exhausted`：是否因连续同因达上限（否则为「同因复现，已提前停止重试」）。
+    fn report_inactive(self: &Arc<Self>, report: Option<InactiveReport>, exhausted: bool) {
+        self.logger.log(
+            LogSource::Launcher,
+            LogLevel::Error,
+            &format!(
+                "未激活条目为持久性故障，已停止自动重启（重启无法修复）。{}明细：\n{}",
+                if exhausted {
+                    format!("同一成因已连续 {MAX_PENDING_AUTO_RESTARTS} 轮出现；")
+                } else {
+                    "与上一轮启动成因相同；".to_string()
+                },
+                report
+                    .as_ref()
+                    .map(|report| report.summary.as_str())
+                    .unwrap_or("（未能读取 dsh stderr）"),
+            ),
+        );
+        // 条目自身的错误（真因）单独打一条：它比「N entries did not activate」直接得多
+        //（例：`TypeError: ctx.settings.register is not a function`）。
+        if let Some(cause) = report.as_ref().and_then(|report| report.cause.as_deref()) {
+            self.logger.log(
+                LogSource::Launcher,
+                LogLevel::Error,
+                &format!("未激活条目的直接错误：{cause}"),
+            );
+        }
+        // 归因：定位到具体插件时给出「升级到兼容 dsh 版本的插件 / 在插件面板禁用它」
+        // 两条可执行路径；匹配不到时给出通用指引（不自动改动用户插件）。
+        match crate::core::plugin::attribute_inactive_entries(&self.logger) {
+            Some(package) => {
+                // 同时把错误写进注册表 lastError：插件面板本就有该列，
+                // 用户不必翻日志就能看到「哪个插件、什么错」（v0.9.12）。
+                if let Some(cause) = report.as_ref().and_then(|report| report.cause.as_deref()) {
+                    let _ = crate::core::plugin::record_activation_error(&package, cause);
+                }
+                self.logger.log(
+                    LogSource::Launcher,
+                    LogLevel::Error,
+                    &format!(
+                        "归因：插件 {package} 在当前 dsh 版本下激活失败（上为该插件的自身报错）。处置：在「插件」面板禁用它，或升级该插件到支持当前 dsh 的版本；修好后点「启动」即可恢复（无需重装 dsh）。"
+                    ),
+                );
+            }
+            None => self.logger.log(
+                LogSource::Launcher,
+                LogLevel::Error,
+                "未能归因到具体插件（不做任何自动卸载）；请在「插件」面板逐个禁用排查，或查看上方明细中的插件名与错误信息。",
+            ),
+        }
     }
 
     /// 立即执行一次对账（供启动等待路径按需调用，使就绪收敛**不必等下一个 5s 周期**）。
@@ -1297,39 +1452,116 @@ fn extract_web_url(line: &str) -> Option<String> {
     }
 }
 
-/// 扫描本次启动的 dsh stderr 落盘文件中的「未激活条目」汇总。
+/// 扫描本次启动的 dsh stderr 落盘文件，构造「未激活条目」审查结果。
 ///
-/// 判据：`entries did not activate`（dsh `auditStartupEntries` 的固定措辞，
-/// packages/boot/app-boot/src/index.ts:801）。stderr 文件每次启动被截断重建
-/// （open_redirect_file），因此文件内容即本次启动的输出，无需按时间过滤。
-/// 单条目的失败同样命中（"1 entry did not activate"，共用名词单复数之外的
-/// severity 前缀结构一致）。
+/// 判据（对齐 dsh `packages/boot/app-boot` 的 `activationDiagnostic` /
+/// `inactiveDiagnostic`）：
+/// - 汇总行：`<bin>: warning: N entries did not activate`；
+/// - 条目行：`<id> (<pkg>): pending (waiting for service[s]: …)` 或 `<id> (<pkg>): <Error>`；
+/// - 条目自身的错误堆栈（`    at …`）跟在条目行后，**必须一起收集**：
+///   它是归因第三方插件的唯一线索（例：`mnemon (dsh-mnemon): TypeError:
+///   ctx.settings.register is not a function` 后的
+///   `at new MemoryPluginManagement (...dsh-mnemon/lib/index.js…)`）。
 ///
-/// 返回 Some(摘要)：汇总行 + 全部 pending/失败明细（最多 16 行，防淹没）；
-/// 返回 None：健康（或文件不可读——宁勿误报不误杀启动，P0-1 语义）。
-fn stderr_inactive_entries_summary() -> Option<String> {
+/// stderr 文件每次启动被截断重建（`open_redirect_file`），因此文件内容即本次启动的输出，
+/// 无需按时间过滤。
+///
+/// 返回 `Some(report)`：存在未激活条目；`None`：健康（或文件不可读——宁勿误报，P0-1 语义）。
+fn inactive_entries_report() -> Option<InactiveReport> {
     let path = dsh_stderr_path();
     let text = std::fs::read_to_string(&path).ok()?;
-    let mut lines = text.lines().filter(|line| {
-        let t = line.trim();
-        // 剥离可能的日志前缀后匹配固定短语/明细行
-        t.contains("did not activate")
-            || t.contains("): pending")
-            || t.contains("): failed")
-            || t.contains("failed to import")
-    });
-    let summary = lines.next()?.trim().to_string();
-    let detail: Vec<String> = lines
-        .take(16)
-        .map(|l| l.trim().to_string())
-        .collect();
-    Some(if detail.is_empty() {
-        summary
+    parse_inactive_report(&text)
+}
+
+/// 从 dsh stderr 全文解析审查结果（纯函数，供单测与集成测试用真实现场样本直接覆盖）。
+pub fn parse_inactive_report(text: &str) -> Option<InactiveReport> {
+    let summary_line = text.lines().find(|line| line.contains("did not activate"))?;
+    // 汇总行之后为条目块：条目行 + 其后的缩进堆栈行（到下一个条目行/空行为止）。
+    let after_summary = text
+        .lines()
+        .skip_while(|line| !line.contains("did not activate"))
+        .skip(1);
+    let mut detail: Vec<String> = Vec::new();
+    for line in after_summary {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // 条目行之后的长串 `    at …` / `Caused by:` 堆栈行：归因线索，并入明细。
+        let is_stack = line.starts_with("    ")
+            || trimmed.starts_with("at ")
+            || trimmed.starts_with("Caused by");
+        if !is_stack && is_inactive_header(trimmed) {
+            // 新条目开始：只收前 INACTIVE_DETAIL_MAX 行（防淹没），不再计入统计。
+            if detail.len() < INACTIVE_DETAIL_MAX {
+                detail.push(trimmed.to_string());
+            }
+            continue;
+        }
+        if is_stack {
+            if detail.len() < INACTIVE_DETAIL_MAX {
+                detail.push(trimmed.to_string());
+            }
+            continue;
+        }
+        // 非条目、非堆栈的其它行（如 dsh 后续启动日志）：条目块结束。
+        break;
+    }
+    let signature = inactive_signature(&detail);
+    let cause = inactive_cause(&detail);
+    let summary = if detail.is_empty() {
+        summary_line.trim().to_string()
     } else {
-        format!("{summary}
-  {}", detail.join("
-  "))
+        format!("{}\n  {}", summary_line.trim(), detail.join("\n  "))
+    };
+    Some(InactiveReport {
+        summary,
+        cause,
+        signature,
     })
+}
+
+/// 条目行判定：`<id> (<pkg>): pending (…)` / `<id> (<pkg>): <Error>`。
+///
+/// 采纳宽判据（含 `): ` 且带括号包名）而非只匹 `pending`/`failed`：
+/// 旧实现匹配 `"): failed"`——dsh **从不输出**该串（失败条目渲染为 `: <Error>`），
+/// 属死分支；`"failed to import"` 也不是条目行格式（它没有包名前缀，
+/// 真因在随后的堆栈行里）——两者都不会影响健康判定，但会让明细偏短。
+fn is_inactive_header(line: &str) -> bool {
+    line.contains("): ") && line.contains('(') && !line.starts_with("at ")
+}
+
+/// 从明细中提取第一条「真因」文本，供归因提示。
+///
+/// 优先取**堆栈/错误描述行**（含 `Error:` / `TypeError` 等），其次取条目行本身就带
+/// 错误的情况（`<id> (<pkg>): TypeError: …`）。pending 行不是真因（它只是等待被
+/// 失败的插件提供的服务），不作为 cause。
+fn inactive_cause(detail: &[String]) -> Option<String> {
+    let looks_like_error = |line: &str| {
+        (line.contains("Error") || line.contains("error")) && !line.contains("did not activate")
+    };
+    detail
+        .iter()
+        .find(|line| looks_like_error(line) && line.starts_with("at "))
+        .or_else(|| detail.iter().find(|line| looks_like_error(line)))
+        .cloned()
+}
+
+/// 未激活条目的**稳定签名**（用于跨启动比较「是否同一成因」）。
+///
+/// 取每条条目行的 `<id> (<pkg>): <detail>` 前 120 字符（丢掉后续堆栈路径与行号噪声），
+/// 排序后拼接：
+/// - 忽略行序（dsh 的 pending 顺序随并发变化，但成因相同）；
+/// - 忽略堆栈路径与行号（同一错误的源码路径可能随版本变化）。
+/// 仅用于**相等性比较**，不做展示，故无需人类可读。
+fn inactive_signature(detail: &[String]) -> String {
+    let mut keys: Vec<String> = detail
+        .iter()
+        .filter(|line| is_inactive_header(line))
+        .map(|line| line.chars().take(120).collect::<String>())
+        .collect();
+    keys.sort();
+    keys.join(" | ")
 }
 
 /// 解码 Windows 控制台输出（UTF-8 优先，失败回退代码页 GBK/OEM）
@@ -1440,6 +1672,10 @@ mod tests {
     use super::cmdline_looks_like_dsh;
     use super::decode_console_text;
     use super::extract_web_url;
+    use super::inactive_cause;
+    use super::inactive_signature;
+    use super::is_inactive_header;
+    use super::parse_inactive_report;
     use super::parse_lock_holder_pid;
     use super::starting_convergence;
     use super::DshStatus;
@@ -1458,7 +1694,7 @@ mod tests {
         assert_eq!(parse_lock_holder_pid("not json"), None);
     }
 
-    /// v0.9.6 P0-1：stderr 未激活条目扫描的匹配逻辑（dsh auditStartupEntries
+    /// v0.9.6 P0-1：stderr 未激活条目扫描的匹配逻辑（dsh app-boot `activationDiagnostic`
     /// 固定措辞）。样本取自 2026-09-16 审计现场（dsh-web-stderr.log）。
     #[test]
     fn test_stderr_inactive_match_logic() {
@@ -1469,10 +1705,7 @@ mod tests {
 ";
         let hit: Vec<&str> = sample.lines().filter(|line| {
             let t = line.trim();
-            t.contains("did not activate")
-                || t.contains("): pending")
-                || t.contains("): failed")
-                || t.contains("failed to import")
+            t.contains("did not activate") || is_inactive_header(t)
         }).collect();
         assert_eq!(hit.len(), 3);
         assert!(hit[0].contains("5 entries did not activate"));
@@ -1482,10 +1715,260 @@ mod tests {
         let healthy = "time=... msg=\"starting server\"
 GitHub MCP Server running on stdio
 ";
-        assert!(healthy.lines().all(|line| !(line.contains("did not activate")
-            || line.contains("): pending")
-            || line.contains("): failed")
-            || line.contains("failed to import"))));
+        assert!(healthy
+            .lines()
+            .all(|line| !line.contains("did not activate") && !is_inactive_header(line.trim())));
+    }
+
+    /// v0.9.12 端到端：用 2026-09-22 真实现场样本（dsh-web-stderr.log 截取）验证
+    /// 「未激活条目」解析必须同时得到 ① 完整明细、② 真因（插件自身错误）、
+    /// ③ 可跨启动比较的签名。
+    ///
+    /// 这份样本是修复的直接依据：dsh-mnemon 调了 0.1.7 已移除的
+    /// `ctx.settings.register`，导致 mnemonMemory 缺失 → 4 个 mnemon-* pending。
+    /// 旧实现会把堆栈行全部丢掉（它只白名单匹配固定短语），因此既看不到真因、
+    /// 也无法判定“同因复现”。
+    #[test]
+    fn test_parse_inactive_report_real_world_sample() {
+        let sample = "time=2026-09-22T16:01:00.781+08:00 level=INFO msg=\"client log level set\"
+
+dsh: warning: 5 entries did not activate
+mnemon-source-runtime (dsh-mnemon-source-runtime): pending (waiting for service: mnemonMemory)
+mnemon-source-documents (dsh-mnemon-source-documents): pending (waiting for service: mnemonMemory)
+mnemon-source-memory-spaces (dsh-mnemon-source-memory-spaces): pending (waiting for service: mnemonMemory)
+mnemon-strategy-default-three-tier (dsh-mnemon-strategy-default-three-tier): pending (waiting for service: mnemonMemory)
+mnemon (dsh-mnemon): TypeError: ctx.settings.register is not a function
+    at new MemoryPluginManagement (file:///C:/Users/Administrator/.dsh/profiles/web/node_modules/dsh-mnemon/lib/index.js:8455:32)
+    at new apply (file:///C:/Users/Administrator/.dsh/profiles/web/node_modules/dsh-mnemon/lib/index.js:9444:24)
+    at Fiber.execute (file:///C:/Users/Administrator/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis/lib/index.js:1068:24)
+";
+        let report = parse_inactive_report(sample).expect("现场样本必须被判为未激活");
+        // ① 明细：汇总行 + 5 个条目 + 3 个堆栈行（堆栈是归因线索，不得丢弃）
+        assert!(report.summary.contains("5 entries did not activate"));
+        assert!(report.summary.contains("mnemon-source-runtime"));
+        assert!(
+            report.summary.contains("MemoryPluginManagement"),
+            "堆栈行必须保留（归因线索），实际:\n{}",
+            report.summary
+        );
+        // ② 真因：必须是插件自身错误，不是 pending 行
+        let cause = report.cause.expect("必须提取到真因");
+        assert!(
+            cause.contains("ctx.settings.register"),
+            "真因应为插件自身错误，实际: {cause}"
+        );
+        // ③ 签名：换行序 / 换用户目录后必须不变（让「同因」判定成立）
+        let reordered = "dsh: warning: 5 entries did not activate
+mnemon (dsh-mnemon): TypeError: ctx.settings.register is not a function
+    at new MemoryPluginManagement (file:///D:/other-user/.dsh/profiles/web/node_modules/dsh-mnemon/lib/index.js:1:1)
+mnemon-source-runtime (dsh-mnemon-source-runtime): pending (waiting for service: mnemonMemory)
+mnemon-source-documents (dsh-mnemon-source-documents): pending (waiting for service: mnemonMemory)
+mnemon-source-memory-spaces (dsh-mnemon-source-memory-spaces): pending (waiting for service: mnemonMemory)
+mnemon-strategy-default-three-tier (dsh-mnemon-strategy-default-three-tier): pending (waiting for service: mnemonMemory)
+";
+        let report2 = parse_inactive_report(reordered).expect("重排样本仍应被判为未激活");
+        assert_eq!(
+            report.signature, report2.signature,
+            "同一成因（行序/路径不同）必须得到相同签名"
+        );
+        // 干净样本（无 did not activate）→ 不得误报
+        assert!(parse_inactive_report("starting server\nready\n").is_none());
+    }
+
+    /// v0.9.12：失败条目是 `<id> (<pkg>): <Error>`（无 `failed` 字样）——
+    /// 旧实现的 `"): failed"` 是**永不可达**的死判据，必须被本条回归拦住。
+    #[test]
+    fn test_inactive_header_covers_error_entries() {
+        assert!(is_inactive_header(
+            "workspace-archive-manager (@michengai/dsh-archive-manager/workspace): Error: typert: …"
+        ));
+        assert!(is_inactive_header(
+            "mnemon (dsh-mnemon): TypeError: ctx.settings.register is not a function"
+        ));
+        assert!(is_inactive_header(
+            "mnemon-source-runtime (dsh-mnemon-source-runtime): pending (waiting for service: mnemonMemory)"
+        ));
+        // 堆栈行与非条目行不得被误判为条目
+        assert!(!is_inactive_header(
+            "at new MemoryPluginManagement (file:///C:/…/dsh-mnemon/lib/index.js:8455:32)"
+        ));
+        assert!(!is_inactive_header("    at Fiber.execute (file:///…)"));
+        assert!(!is_inactive_header("dsh: warning: 5 entries did not activate"));
+    }
+
+    /// v0.9.12：签名必须**忽略行序与堆栈路径/行号差异**（否则同一成因在两次启动间
+    /// 会算出不同签名，使「同因判定」失效、重启循环回归）。
+    #[test]
+    fn test_inactive_signature_ignores_order_and_stack_noise() {
+        let first = vec![
+            "mnemon-source-runtime (dsh-mnemon-source-runtime): pending (waiting for service: mnemonMemory)"
+                .to_string(),
+            "mnemon (dsh-mnemon): TypeError: ctx.settings.register is not a function".to_string(),
+            "    at new MemoryPluginManagement (file:///C:/Users/A/.dsh/profiles/web/node_modules/dsh-mnemon/lib/index.js:8455:32)"
+                .to_string(),
+        ];
+        // 同成因：条目顺序颠倒 + 堆栈行号变化（/lib/index.js:9999:10）
+        let second = vec![
+            "mnemon (dsh-mnemon): TypeError: ctx.settings.register is not a function".to_string(),
+            "    at new MemoryPluginManagement (file:///C:/Users/B/.dsh/profiles/web/node_modules/dsh-mnemon/lib/index.js:9999:10)"
+                .to_string(),
+            "mnemon-source-runtime (dsh-mnemon-source-runtime): pending (waiting for service: mnemonMemory)"
+                .to_string(),
+        ];
+        assert_eq!(
+            inactive_signature(&first),
+            inactive_signature(&second),
+            "同成因必须得到相同签名（行序与堆栈路径不得参与）"
+        );
+        // 不同成因（换了个插件）必须得到不同签名
+        let other = vec![
+            "workspace-archive-manager (@michengai/dsh-archive-manager): Error: no create() factory"
+                .to_string(),
+        ];
+        assert_ne!(inactive_signature(&first), inactive_signature(&other));
+    }
+
+    /// v0.9.12：归因线索取「条目自身错误」而非 pending 行（pending 只是被阻塞的结果）。
+    #[test]
+    fn test_inactive_cause_prefers_plugin_error() {
+        let detail = vec![
+            "mnemon-source-runtime (dsh-mnemon-source-runtime): pending (waiting for service: mnemonMemory)"
+                .to_string(),
+            "mnemon (dsh-mnemon): TypeError: ctx.settings.register is not a function".to_string(),
+            "    at new MemoryPluginManagement (file:///C:/…/dsh-mnemon/lib/index.js:8455:32)"
+                .to_string(),
+        ];
+        let cause = inactive_cause(&detail).expect("应命中断言错误行");
+        assert!(
+            cause.contains("ctx.settings.register"),
+            "应取插件自身错误，实际: {cause}"
+        );
+        assert!(
+            !cause.contains("pending"),
+            "不得把 pending 行当成因，实际: {cause}"
+        );
+        // 只有 pending、没有错误行 → 无成因（不误报）
+        let pending_only = vec![
+            "x (pkg-x): pending (waiting for service: y)".to_string(),
+        ];
+        assert_eq!(inactive_cause(&pending_only), None);
+    }
+
+    /// v0.9.12：心跳进度曲线契约（「进度条不正常」修复的可验证断言）。
+    ///
+    /// 必须同时满足：① 单调不减；② 第 1 秒就明显离开 0（用户立即看到在动）；
+    /// ③ 永不触及 100（不得提前假完成）；④ 真实安装窗口（~3 分钟）内
+    /// 单次平台期不超过 `MAX_PLATEAU_SECS`（观感上即“进度条卡住”）；
+    /// ⑤ 超长安装有界。
+    ///
+    /// 旧实现在此全部不成立：非 warn 行共 3 行 → 停在 6% 近 2 分钟（平台期 ~120s），
+    /// 之后直接跳 100。
+    #[test]
+    fn test_npm_heartbeat_curve_is_monotonic_bounded() {
+        use crate::commands::version::{npm_heartbeat_percent, NPM_PROGRESS_HEARTBEAT_CAP};
+        /// 前 3 分钟允许的最长“进度条不动”窗口。
+        ///
+        /// 取 4 秒：sqrt 曲线在整数下必然出现平台（步长随进度变小），但 4 秒内
+        /// 必定上升 1%，视觉上仍是“持续在动”；用户真正抱怨的是**分钟级**停驻
+        /// （旧实现停在 6% 近 2 分钟）。该常量同时是回归门禁：一旦有人把曲线改回
+        /// 慢收敛形式（如 `CAP·n/(n+k)` 或更小的系数），平台期会立刻超标而测试失败。
+        const MAX_PLATEAU_SECS: u32 = 4;
+        let mut previous = 0u8;
+        let mut plateau = 0u32;
+        let mut max_plateau_first_3min = 0u32;
+        for ticks in 1..=3600u64 {
+            let value = npm_heartbeat_percent(ticks);
+            assert!(value >= previous, "第 {ticks} 秒不得回退（{previous} → {value}）");
+            assert!(value <= NPM_PROGRESS_HEARTBEAT_CAP, "第 {ticks} 秒不得超过封顶");
+            assert!(value < 100, "第 {ticks} 秒不得触及 100（假完成）");
+            if value == previous {
+                plateau += 1;
+            } else {
+                plateau = 0;
+            }
+            if ticks <= 180 {
+                max_plateau_first_3min = max_plateau_first_3min.max(plateau);
+            }
+            previous = value;
+        }
+        assert!(
+            npm_heartbeat_percent(1) >= 5,
+            "第 1 秒必须明显离开 0%（实测量级 5%+），实际 {}",
+            npm_heartbeat_percent(1)
+        );
+        assert!(
+            max_plateau_first_3min <= MAX_PLATEAU_SECS,
+            "前 3 分钟单次平台期不得超过 {MAX_PLATEAU_SECS} 秒（观感即“卡住”），实际 {max_plateau_first_3min} 秒"
+        );
+        // 真实安装时长（实测 npm 安装 dsh 约 73s / 2 分钟）：1 分钟内须过半，
+        // 2 分钟内须过 2/3，否则用户仍会觉得“进度条没动”。
+        assert!(
+            npm_heartbeat_percent(60) > NPM_PROGRESS_HEARTBEAT_CAP / 2,
+            "1 分钟应推进过半，实际 {}",
+            npm_heartbeat_percent(60)
+        );
+        assert!(
+            npm_heartbeat_percent(120) > NPM_PROGRESS_HEARTBEAT_CAP * 2 / 3,
+            "2 分钟应推进过 2/3，实际 {}",
+            npm_heartbeat_percent(120)
+        );
+        // 超长安装：封顶后保持不变（幂等）
+        assert_eq!(npm_heartbeat_percent(3600), NPM_PROGRESS_HEARTBEAT_CAP);
+        assert_eq!(npm_heartbeat_percent(u64::MAX), NPM_PROGRESS_HEARTBEAT_CAP);
+        // isqrt 自身正确性（牛顿迭代边界）
+        use crate::commands::version::isqrt;
+        assert_eq!(isqrt(0), 0);
+        assert_eq!(isqrt(1), 1);
+        assert_eq!(isqrt(15), 3);
+        assert_eq!(isqrt(16), 4);
+        assert_eq!(isqrt(1_000_000), 1000);
+        assert_eq!(isqrt(u64::MAX), 4_294_967_295);
+    }
+
+    /// v0.9.12：pending 自动重启的决策表（用真实故障形态参数化）。
+    ///
+    /// 现场参数（2026-09-22）：首轮 pending（有签名、无上轮签名、0 次重启）→ 重启；
+    /// 重启后再次命中**同一签名** → 必须**立即停止**（不跑完 3 次）；
+    /// 换了新成因 → 允许再试；同因出现在次数耗尽时 → 同样停止；
+    /// 无签名（读不到 stderr）→ 不做无依据重启。
+    #[test]
+    fn test_pending_restart_decision_table() {
+        use super::{pending_restart_decision, PendingRestartAction, MAX_PENDING_AUTO_RESTARTS};
+        // 首轮：有签名、非同因、未重启过 → 重启一次
+        assert_eq!(
+            pending_restart_decision(false, true, 0),
+            PendingRestartAction::Restart
+        );
+        // 核心回归：同因复现必须立刻判为持久性问题（不得再重启）
+        assert_eq!(
+            pending_restart_decision(true, true, 1),
+            PendingRestartAction::PersistentAfterRestart,
+            "同一成因第二次出现就应停止重启（旧实现会白白跑完 {MAX_PENDING_AUTO_RESTARTS} 次）"
+        );
+        // 同因判定优先于次数上限：即使次数已满，也应归类为同因而不是 exhausted
+        assert_eq!(
+            pending_restart_decision(true, true, MAX_PENDING_AUTO_RESTARTS),
+            PendingRestartAction::PersistentAfterRestart
+        );
+        // 每轮换新成因：次数耗尽后停止
+        assert_eq!(
+            pending_restart_decision(false, true, MAX_PENDING_AUTO_RESTARTS),
+            PendingRestartAction::Exhausted
+        );
+        assert_eq!(
+            pending_restart_decision(false, true, MAX_PENDING_AUTO_RESTARTS + 5),
+            PendingRestartAction::Exhausted
+        );
+        // 无签名：不得重启（否则可能陷入无依据的循环）
+        assert_eq!(
+            pending_restart_decision(false, false, 0),
+            PendingRestartAction::Unknown
+        );
+        assert_eq!(
+            pending_restart_decision(true, false, 0),
+            PendingRestartAction::Unknown,
+            "无签名时不得因 same_as_last 而误判为持久性故障"
+        );
     }
 
     /// G4（审计 RT-01）：互斥量**中毒**后仍可继续读写（不得 panic）。

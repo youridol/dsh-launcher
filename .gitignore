@@ -29,3 +29,6 @@ src-tauri/target
 
 # TypeScript build info (tsc -b / project refs)
 *.tsbuildinfo
+
+# 本地记忆工具状态（非源码）
+.mnemon

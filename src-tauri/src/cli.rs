@@ -60,8 +60,10 @@ mcp add 选项（除 --raw-config 外均为官方字段名）：
   --raw-config <file>                官方 config 体的原始 YAML 片段（与结构化字段互斥）
 
 说明：
-  插件按 ID（包名）独立管理生命周期；启停写 profile 的受管 patch 区块并由 dsh 热重载，
-  装卸走官方 `dsh plugin --profile web ...` 通道并在需要时自动重启 dsh。
+  插件按 ID（包名）独立管理生命周期；启停写 profile 的受管 patch 区块并由 dsh 热重载。
+  装卸走官方 `dsh plugin --profile web ...` 通道：dsh 运行中且 profile 层启用了官方 HMR
+  （@deepseek-ai/dsh-hmr，它同时监听 profile package.json 的 bundles 成员）时**就地热应用**，
+  不停止、不重启 dsh；HMR 不可用才退回 stop → 变更 → start 事务；dsh 未运行则仅落盘。
   技能共享以官方 agentsHome 根为真源（技能 ~/.agents/skills；指令 ~/.agents/AGENTS.md）。
   MCP server 写 $DSH_HOME/cordis.patch.yml 的受管 MCP 区块；启停走行级 disabled 定向
   覆盖，三类变更**都不重启 dsh**（受管 profile web 为 patchReload=live）。

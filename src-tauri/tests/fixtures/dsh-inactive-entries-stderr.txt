@@ -1,0 +1,42 @@
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+time=2026-09-22T16:01:00.503+08:00 level=INFO msg="🔐 Retrieving GitHub credentials..."
+time=2026-09-22T16:01:00.590+08:00 level=INFO msg="✅ Authenticated" host=https://github.com
+time=2026-09-22T16:01:00.590+08:00 level=INFO msg="📦 Preparing bundled MCP server..." version=v1.12.1
+time=2026-09-22T16:01:00.590+08:00 level=INFO msg="✅ Ready! Starting MCP server..."
+time=2026-09-22T16:01:00.699+08:00 level=INFO msg="🚀 Starting bundled github-mcp-server" version=v1.12.1
+time=2026-09-22T16:01:00.766+08:00 level=INFO msg="starting server" version=1.12.1 host=https://github.com readOnly=false lockdownEnabled=false
+GitHub MCP Server running on stdio
+time=2026-09-22T16:01:00.780+08:00 level=INFO msg="server run start"
+time=2026-09-22T16:01:00.781+08:00 level=INFO msg="server connecting"
+time=2026-09-22T16:01:00.781+08:00 level=INFO msg="server session connected" session_id=""
+time=2026-09-22T16:01:00.781+08:00 level=INFO msg="client log level set" level=""
+Unknown arguments: --updateChecks
+chrome-devtools-mcp exposes content of the browser instance to the MCP clients allowing them to inspect,
+debug, and modify any data in the browser or DevTools.
+Avoid sharing sensitive or personal information that you do not want to share with MCP clients.
+Performance tools may send trace URLs to the Google CrUX API to fetch real-user experience data. To disable, run with --no-performance-crux.
+dsh: warning: 5 entries did not activate
+mnemon (dsh-mnemon): TypeError: ctx.settings.register is not a function
+    at new MemoryPluginManagement (file:///C:/Users/<user>/.dsh/profiles/web/node_modules/dsh-mnemon/lib/index.js:8455:32)
+    at new apply (file:///C:/Users/<user>/.dsh/profiles/web/node_modules/dsh-mnemon/lib/index.js:9444:24)
+    at Fiber.execute (file:///C:/Users/<user>/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis/lib/index.js:1068:24)
+    at file:///C:/Users/<user>/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis/lib/index.js:1142:34
+    at file:///C:/Users/<user>/.dsh/profiles/web/#mnemon
+    at file:///C:/Users/<user>/.dsh/profiles/web/#mnemon-bundle
+    at file:///C:/Users/<user>/.dsh/profiles/web/#include
+mnemon-source-runtime (dsh-mnemon-source-runtime): pending (waiting for service: mnemonMemory)
+mnemon-source-documents (dsh-mnemon-source-documents): pending (waiting for service: mnemonMemory)
+mnemon-source-memory-spaces (dsh-mnemon-source-memory-spaces): pending (waiting for service: mnemonMemory)
+mnemon-strategy-default-three-tier (dsh-mnemon-strategy-default-three-tier): pending (waiting for service: mnemonMemory)
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed
+dsh: skipping profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile": Error: dsh: cannot resolve profile bundle "@deepseek-ai/dsh-experimental-agent-team-web-profile" from the dsh installation or C:\Users\<user>\.dsh\profiles\web; run 'dsh plugin --profile web install' if its dependency is not installed

@@ -376,34 +376,77 @@ pub async fn get_install_paths() -> InstallPaths {
 }
 
 /// npm 通道安装：流式执行 npm install -g，输出写日志 + 进度事件
+///
+/// v0.9.12（进度条修复）：此前按「非 warn 行数 × 2%」步进，而 npm 11 的进度条是
+/// **TTY-only** 的 stderr gauge（`npm/lib/utils/display.js` → `new Progress({ stream:
+/// stderr })`），重定向到管道后**一行也不输出**；实测真实 dsh 安装（`added 28
+/// packages … in 2m`）非 warn 行只有 3 行 → 进度条在 ~6% 停驻近 2 分钟后直接跳 100。
+///
+/// 现改为**心跳估时 + 阶段预算**：
+/// - 心跳线程每 1s 推一次，使进度条始终在动（用户可判定「未卡死」）；
+/// - 在 `[1, NPM_PROGRESS_HEARTBEAT_CAP]` 区间内按指数衰减爬升
+///   （早快后慢，避免长时间空转时爬满），封顶后保持；
+/// - 行回调仅在**确有输出**时把进度往上抬一下（`install`, `added`, `changed` 行），
+///   不再把行数作为唯一来源；
+/// - 安装真实完成后由 `Done/100` 收尾（封顶值刻意低于 100，不造成“已完成”的假象）。
+///
+/// 为何不解析 npm 的 `--loglevel=http` 真实进度：需额外网络请求行（相当于把
+/// 安装成本翻倍）且 npm 从不保证输出格式稳定；心跳方案零可靠性假设。
 fn install_npm_version(logger: &Arc<crate::core::logging::Logger>, version: &str) -> Result<String, String> {
     let spec = format!("@deepseek-ai/dsh@{version}");
     logger.info(&format!("开始 npm 安装 {spec} …"));
-    // npm 在非 TTY 下无逐字节进度，采用阶段估算：
-    // 每收到一行输出步进 5%，到 90% 封顶，完成时置 100。
-    // Fn 闭包需 Send+Sync，用 Arc<AtomicU8> 保存步进状态
-    let step = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    // 共享进度值（行回调与心跳线程都只做 max 提升，不会回退）
+    let percent = Arc::new(std::sync::atomic::AtomicU8::new(1));
     let cb: Arc<stream::LineCallback> = {
         let logger = Arc::clone(logger);
-        let step = Arc::clone(&step);
+        let percent = Arc::clone(&percent);
         Arc::new(move |_lvl, line| {
+            // npm 噪声行（warn/error 由正常错误路径与尾部诊断处理）不推进度
             if line.starts_with("npm warn") || line.starts_with("npm error") || line.starts_with("npm ERR") {
                 return;
             }
             use std::sync::atomic::Ordering;
-            let s = (step.load(Ordering::Relaxed) + 2).min(90);
-            step.store(s, Ordering::Relaxed);
-            logger.progress("npm", crate::core::events::InstallPhase::Install, s, line.to_string());
+            let current = percent.load(Ordering::Relaxed);
+            // 真实输出行意味着安装确实在推进：每次抬 2%，但不高过心跳封顶
+            if current < NPM_PROGRESS_HEARTBEAT_CAP {
+                let next = current.saturating_add(2).min(NPM_PROGRESS_HEARTBEAT_CAP);
+                percent.store(next, Ordering::Relaxed);
+                logger.progress(
+                    "npm",
+                    crate::core::events::InstallPhase::Install,
+                    next,
+                    line.to_string(),
+                );
+            }
         })
     };
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // 立即推一次 Install 进度：不能等心跳线程的第一次 tick（1s），
+    // 否则用户点击后会先看到 0% 停留一秒（修复前的静止观感就是从这里开始的）。
+    logger.progress(
+        "npm",
+        crate::core::events::InstallPhase::Install,
+        1,
+        format!("正在安装 dsh {version} …"),
+    );
+    let heartbeat = spawn_npm_heartbeat(
+        logger,
+        Arc::clone(&percent),
+        Arc::clone(&stop),
+        format!("正在安装 dsh {version} …"),
+    );
     let mut c = command::hidden_cmd("npm");
     c.args(["install", "-g", &spec]);
     // 审计修复 2.1：npm registry 镜像配置此前从未生效，此处注入
     if let Some(reg) = crate::core::config::current_npm_registry() {
         c.arg("--registry").arg(reg);
     }
-    stream::run_streamed(logger, c, LogLevel::Info, LogLevel::Warn, Some(cb))
-        .map_err(|e| format!("npm 安装失败: {e}"))?;
+    let result = stream::run_streamed(logger, c, LogLevel::Info, LogLevel::Warn, Some(cb))
+        .map_err(|e| format!("npm 安装失败: {e}"));
+    // 停心跳（成功失败都要停，否则成功后的 Done/100 会被心跳覆写）
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = heartbeat.join();
+    result?;
     logger.progress(
         "npm",
         crate::core::events::InstallPhase::Done,
@@ -411,4 +454,91 @@ fn install_npm_version(logger: &Arc<crate::core::logging::Logger>, version: &str
         "安装完成",
     );
     Ok(format!("已安装 dsh {version}（npm 通道）"))
+}
+
+/// npm 安装进度心跳封顶值（真实完成由 `InstallPhase::Done` 置 100）。
+/// 取 92：长时间不爬满，同时让用户看到明确前进。
+///
+/// 公开为 `pub` 是为了单测直接验证曲线契约（`npm_heartbeat_percent`）。
+#[allow(dead_code)] // 仅测试引用
+pub const NPM_PROGRESS_HEARTBEAT_CAP: u8 = 92;
+
+/// 纯函数：心跳第 `ticks` 秒应推送的进度百分比。
+///
+/// 曲线：`1 + isqrt(ticks * 169) / 2`（即 `1 + 6.5·√ticks`），封顶
+/// `NPM_PROGRESS_HEARTBEAT_CAP`——实测点位：
+///
+/// | 时刻 | 1s | 60s | 120s | 180s | ~196s 后 |
+/// |---|---|---|---|---|---|
+/// | 进度 | 7% | 51% | 72% | 88% | 92%（封顶） |
+///
+/// 满足四条硬契约（均由测试锁定）：
+/// - 第 1 秒即 7%：用户点完就能看到在动，不会以为没开始；
+/// - **单调不减**且前 3 分钟单次平台期 ≤ 4s（观感上始终在动）；
+/// - **永不触及 100**（完成由 `Done/100` 收尾，避免提前假完成）；
+/// - 超长安装有界（封顶后不再推事件）。
+///
+/// 为何不用双曲线 `CAP·n/(n+k)`：整数截断会在上升途中产生**长达十几秒的平台期**
+/// （实测 n=104..120 都为 86），表现就是用户报告的“进度条卡住”。
+/// 为何用整数算术：避免浮点跨平台取整差异（牛顿迭代求整数平方根，零依赖）。
+///
+/// 抽为 `pub` 纯函数供单测直接覆盖（不得回退/不得假完成是硬契约）。
+pub fn npm_heartbeat_percent(ticks: u64) -> u8 {
+    // isqrt(ticks * 169)/2 ≈ 6.5·sqrt(ticks)
+    let scaled = ticks.saturating_mul(169);
+    let value = 1 + isqrt(scaled) / 2;
+    value.min(NPM_PROGRESS_HEARTBEAT_CAP as u64) as u8
+}
+
+/// 整数平方根（向下取整），牛顿迭代，零依赖且无浮点。
+pub fn isqrt(value: u64) -> u64 {
+    if value < 2 {
+        return value;
+    }
+    let mut guess = 1u64 << ((64 - value.leading_zeros()) / 2 + 1);
+    loop {
+        let next = (guess + value / guess) / 2;
+        if next >= guess {
+            return guess;
+        }
+        guess = next;
+    }
+}
+
+/// 心跳线程：每 1s 推进一次 npm 安装进度（曲线见 `npm_heartbeat_percent`）。
+///
+/// `stop` 置位后本轮循环退出；返回 JoinHandle 供调用方 join（保证 Done/100 是最后一次写入）。
+fn spawn_npm_heartbeat(
+    logger: &Arc<crate::core::logging::Logger>,
+    percent: Arc<std::sync::atomic::AtomicU8>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    message: String,
+) -> std::thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering;
+    let logger = Arc::clone(logger);
+    std::thread::spawn(move || {
+        // 估时爬升（前快后慢）：曲线契约见 `npm_heartbeat_percent`。
+        let mut ticks: u64 = 0;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            ticks += 1;
+            let target = npm_heartbeat_percent(ticks);
+            let current = percent.load(Ordering::Relaxed);
+            if target > current {
+                percent.store(target, Ordering::Relaxed);
+                logger.progress(
+                    "npm",
+                    crate::core::events::InstallPhase::Install,
+                    target,
+                    &message,
+                );
+            }
+        }
+    })
 }

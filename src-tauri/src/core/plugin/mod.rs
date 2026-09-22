@@ -9,6 +9,7 @@
 
 pub mod dump;
 pub mod managed;
+pub mod reload;
 pub mod registry;
 pub mod spec;
 pub mod state;
@@ -47,6 +48,12 @@ pub enum OpStatus {
 pub struct OpResult {
     pub status: OpStatus,
     pub restarted: bool,
+    /// 变更的**生效方式**（v0.9.13，对齐 dsh 0.1.7 官方语义）：
+    /// `hot-apply`（dsh 运行中且 profile 层启用 HMR，就地热应用）/
+    /// `disk-only`（dsh 未运行，仅落盘）/
+    /// `restart-required`（HMR 不可用，走了 stop → 变更 → start 事务）。
+    /// 前端据此区分「已生效（无需重启）」与「需重启」，不再把两种情形混为一谈。
+    pub reload: String,
     pub message: String,
     pub package: Option<String>,
 }
@@ -56,6 +63,8 @@ impl OpResult {
         Self {
             status: OpStatus::Unchanged,
             restarted: false,
+            // 无变更 → 没有生效方式可言；用 disk-only 表述（未碰进程）。
+            reload: reload::ReloadPlan::DiskOnly.as_str().to_string(),
             message: message.into(),
             package,
         }
@@ -65,6 +74,27 @@ impl OpResult {
         Self {
             status: OpStatus::Changed,
             restarted,
+            reload: if restarted {
+                reload::ReloadPlan::RestartTransaction.as_str()
+            } else {
+                reload::ReloadPlan::HotApply.as_str()
+            }
+            .to_string(),
+            message: message.into(),
+            package,
+        }
+    }
+
+    /// 构建结果并显式给出生效方式（装卸路径使用）。
+    fn changed_with(
+        plan: reload::ReloadPlan,
+        message: impl Into<String>,
+        package: Option<String>,
+    ) -> Self {
+        Self {
+            status: OpStatus::Changed,
+            restarted: plan.restarts_dsh(),
+            reload: plan.as_str().to_string(),
             message: message.into(),
             package,
         }
@@ -426,17 +456,26 @@ fn build_views(
     for (package, spec_value) in &manifest.dependencies {
         let in_bundles = manifest.bundles.iter().any(|item| item == package);
         let declares = profile::declares_bundle(package, profile_dir);
-        let row_ids = dump::rows_of_owner(sections, package);
+        // v0.9.14：含嵌套行（与 rows_for / derive_state 保持一致），并报告
+        // group / nested 结构态 —— 否则面板会把不可按 id 停用的行显示为普通行，
+        // 用户无从得知为何点了停用会走层成员通道。
+        let row_ids = dump::all_rows_of_owner(sections, package);
         let rows: Vec<RowView> = row_ids
             .iter()
             .filter_map(|id| index.get(id))
             .map(|(_, row)| RowView {
                 id: row.id.clone(),
                 name: row.name.clone(),
-                state: match row.effective_enabled() {
-                    Some(true) => RowState::Enabled,
-                    Some(false) => RowState::Disabled,
-                    None => RowState::Expression,
+                state: if row.nested {
+                    RowState::Nested
+                } else if row.group {
+                    RowState::Group
+                } else {
+                    match row.effective_enabled() {
+                        Some(true) => RowState::Enabled,
+                        Some(false) => RowState::Disabled,
+                        None => RowState::Expression,
+                    }
                 },
             })
             .collect();
@@ -576,16 +615,31 @@ pub fn list(profile_name: &str, logger: &Arc<Logger>) -> Result<PluginList, Plug
 }
 
 /// 读取某插件的行状态（用于动作校验）。
+///
+/// v0.9.14：**包含嵌套行**（`all_rows_of_owner`），否则 `dsh-mnemon` 这类
+/// 「一个顶层 group 行 + 全部成员嵌套」的插件在启动器里看不到任何可寻址行，
+/// 只能被误判为「全部行由表达式控制」而被拒绝停用。
+///
+/// 状态判定优先级：先看结构（nested / group），再看 `disabled` 取值 —— 结构决定
+/// 该行能否被 profile patch 单独定位，比它当前的 `disabled` 形态更根本。
 fn rows_for(discovered: &Discovered, package: &str) -> (Vec<String>, Vec<RowState>) {
     let index = dump::index_by_id(&discovered.sections);
-    let ids = dump::rows_of_owner(&discovered.sections, package);
+    let ids = dump::all_rows_of_owner(&discovered.sections, package);
     let states = ids
         .iter()
         .filter_map(|id| index.get(id))
-        .map(|(_, row)| match row.effective_enabled() {
-            Some(true) => RowState::Enabled,
-            Some(false) => RowState::Disabled,
-            None => RowState::Expression,
+        .map(|(_, row)| {
+            if row.nested {
+                return RowState::Nested;
+            }
+            if row.group {
+                return RowState::Group;
+            }
+            match row.effective_enabled() {
+                Some(true) => RowState::Enabled,
+                Some(false) => RowState::Disabled,
+                None => RowState::Expression,
+            }
         })
         .collect();
     (ids, states)
@@ -657,6 +711,24 @@ fn shadow_restore_rows(discovered: &Discovered, package: &str) -> Vec<String> {
 
 // ============================ 启停 ============================
 
+/// 把「为什么这些行不可按 id 停用」翻成人类可读的理由（v0.9.14）。
+///
+/// 用于日志与操作消息，让用户明白为何走的是「层成员」而不是补丁行。
+fn unreachable_rows_reason(rows: &[RowState]) -> String {
+    let has_group = rows.iter().any(|r| *r == RowState::Group);
+    let has_nested = rows.iter().any(|r| *r == RowState::Nested);
+    let has_expression = rows.iter().any(|r| *r == RowState::Expression);
+    match (has_group, has_nested, has_expression) {
+        (true, true, _) => "该插件以 group 行为入口、成员行嵌套其下".to_string(),
+        (true, false, true) => "该插件唯一的顶层行是 group 且由 !!js 表达式控制".to_string(),
+        (true, false, false) => "该插件的行都是 group".to_string(),
+        (false, true, true) => "该插件的行均由 !!js 表达式控制且嵌套在 group 下".to_string(),
+        (false, true, false) => "该插件的行都嵌套在 group 下".to_string(),
+        (false, false, true) => "该插件的行均由 !!js 表达式控制".to_string(),
+        (false, false, false) => "该插件没有可按 id 停用的行".to_string(),
+    }
+}
+
 /// 启用/禁用插件（写受管区块，dsh 热重载，不重启）。
 pub fn set_state(
     profile_name: &str,
@@ -705,15 +777,98 @@ fn set_state_inner(
     let existing = managed::read_block(&patch_path).map_err(|e| {
         PluginError::new(PluginErrorKind::ManagedBlockConflict, e)
     })?;
+    // ===== v0.9.14：两层通道（修复「dsh-mnemon 无法停用」）=====
+    //
+    // 旧实现在此只做一件事：对每个非 Expression 行写 `disabled`。三种行被排除：
+    // `Expression`（表达式）、以及当时根本无法识别的嵌套行/ group 行。于是
+    // `dsh-mnemon`（唯一顶层行 `mnemon-bundle` 是 group + 表达式，真正的插件行全部
+    // 嵌套在其 `config` 下）得到 `updates.is_empty()` → 返回
+    // 「[2] …全部行由 !!js 表达式控制 disabled，启动器拒绝覆盖」→ **无法停用**。
+    //
+    // 官方语义（`dsh-plugin-manager`）：
+    // - 补丁层（按 id 写 `disabled`）与**层成员**是两条独立通道；
+    // - `setBundleEnabled(name, false)` = 把包名从 `dsh.profile.bundles` 移除，
+    //   依赖保留、下次启动仍为停用（`operations.ts` 注释原文）。 
+    //
+    // 因此策略是：**只要存在可按 id 停用的行，就沿补丁层（原行为，带影子恢复）；
+    // 否则改走官方层成员通道**。两者都不做才报错。
     let updates: Vec<ManagedEntry> = row_ids
         .iter()
         .zip(row_states.iter())
-        .filter(|(_, row_state)| **row_state != RowState::Expression)
+        .filter(|(_, row_state)| row_state.is_directly_addressable())
         .map(|(id, _)| ManagedEntry::new(id.clone(), !enabled, Some(package.to_string())))
         .collect();
+    // 全部行不可寻址 → 官方层成员通道
+    let uses_layer_channel = updates.is_empty() && !row_states.is_empty();
+    if uses_layer_channel {
+        let reason = unreachable_rows_reason(&row_states);
+        if !enabled {
+            if !in_bundles {
+                return Ok(OpResult::unchanged(
+                    format!("{package} 已处于停用状态（未在 dsh.profile.bundles 中）"),
+                    Some(package.to_string()),
+                ));
+            }
+            logger.info(&format!(
+                "{package} 的全部行不可按 id 停用（{reason}），改用官方层成员通道：从 dsh.profile.bundles 移除"
+            ));
+            profile::set_bundle_selected(&discovered.profile_dir, package, false)?;
+            // 校验：层已移出且依赖仍在
+            let after = profile::read_manifest(&discovered.profile_dir)?;
+            if after.bundles.iter().any(|item| item == package) {
+                return Err(PluginError::verification(format!(
+                    "{package} 未能从 dsh.profile.bundles 中移除"
+                )));
+            }
+            registry.set_desired(package, Some("disabled"));
+            registry.set_error(package, None);
+            if let Some(record) = registry.plugins.iter_mut().find(|r| r.package == package) {
+                record.rows = row_ids;
+            }
+            if let Err(e) = registry.save() {
+                logger.warn(&format!("保存插件注册表失败: {e}"));
+            }
+            let message = format!(
+                "{package} 已停用（{reason}，已按官方语义从层列表移除；依赖保留，dsh 热重载，无需重启）"
+            );
+            logger.info(&message);
+            return Ok(OpResult::changed(message, false, Some(package.to_string())));
+        }
+        // 启用：把层重新选回 bundles（官方 setBundleEnabled(name, true)）
+        if in_bundles {
+            return Ok(OpResult::unchanged(
+                format!("{package} 已处于启用状态"),
+                Some(package.to_string()),
+            ));
+        }
+        logger.info(&format!(
+            "{package} 的全部行不可按 id 停用（{reason}），改用官方层成员通道：重新选入 dsh.profile.bundles"
+        ));
+        profile::set_bundle_selected(&discovered.profile_dir, package, true)?;
+        let after = profile::read_manifest(&discovered.profile_dir)?;
+        if !after.bundles.iter().any(|item| item == package) {
+            return Err(PluginError::verification(format!(
+                "{package} 未能重新选入 dsh.profile.bundles"
+            )));
+        }
+        registry.set_desired(package, Some("enabled"));
+        registry.set_error(package, None);
+        if let Some(record) = registry.plugins.iter_mut().find(|r| r.package == package) {
+            record.rows = row_ids;
+        }
+        if let Err(e) = registry.save() {
+            logger.warn(&format!("保存插件注册表失败: {e}"));
+        }
+        let message = format!(
+            "{package} 已启用（{reason}，已按官方语义重新选入层列表；dsh 热重载，无需重启）"
+        );
+        logger.info(&message);
+        return Ok(OpResult::changed(message, false, Some(package.to_string())));
+    }
     if updates.is_empty() {
         return Err(PluginError::illegal(format!(
-            "插件 {package} 的行全部由表达式控制，启动器拒绝覆盖"
+            "插件 {package} 在 dump 中没有可操作的行，无法执行 {}",
+            action.as_str()
         )));
     }
     // 影子恢复行（v0.9.7，修复「插件禁用官方行+子类替换」模式下的孤儿服务）：
@@ -1003,6 +1158,122 @@ fn restart_if_needed(
     }
 }
 
+/// 一次装卸事务的「生效方式 + 会话保护」上下文（`install` / `uninstall` 共用）。
+///
+/// ## 为什么需要它
+///
+/// 旧实现一律 `stop_if_running` → 官方操作 → `restart_if_needed`，而 dsh 0.1.7 的
+/// profile 层 HMR（`@deepseek-ai/dsh-hmr`）**已包含 profile `package.json` 的
+/// bundle 成员变更热重载**（模块头 `reload.rs` 有源码证据）。于是：
+///
+/// - 运行中装卸会把用户**正在用的会话直接杀掉**，而官方机制本来不需要；
+/// - `stop_if_running` 覆盖 `Running | Starting`，因此**启动中操作插件会杀掉冷启动**；
+/// - 本类型把「该不该碰进程」变成显式判定：
+///   - `HotApply`：dsh 在跑且 HMR 可用 → **不 stop、不 start**，并在操作后校验变更
+///     确实进入 live 配置树；
+///   - `DiskOnly`：dsh 未运行 → **不 stop、不 start**（纯磁盘变更）；
+///   - `RestartTransaction`：HMR 不可用 → 官方 stop → apply → start 事务。
+struct ApplyContext {
+    plan: reload::ReloadPlan,
+    /// 事务开始时 dsh 是否在运行（重启事务收尾依据它决定是否拉起）
+    was_running: bool,
+    /// 操作前的 live 配置摘要（仅 `HotApply` 需要）
+    before: Option<String>,
+}
+
+impl ApplyContext {
+    /// 判定计划、记录基线，并在**需要时**停止 dsh。
+    fn begin(process: Option<&Arc<ProcessManager>>, logger: &Arc<Logger>) -> Self {
+        let plan = reload::plan_for(process);
+        reload::log_plan(plan, logger);
+        // 只有重启事务会停 dsh；热应用与仅落盘路径完全不碰进程。
+        let was_running = if plan == reload::ReloadPlan::RestartTransaction {
+            stop_if_running(process, logger)
+        } else {
+            false
+        };
+        let before = if plan == reload::ReloadPlan::HotApply {
+            reload::live_digest()
+        } else {
+            None
+        };
+        Self {
+            plan,
+            was_running,
+            before,
+        }
+    }
+
+    /// 操作成功后的收尾：校验并（必要时）重启 dsh。
+    ///
+    /// 校验规则（「不能证明生效则回退重启」）：
+    /// - 前后摘要均可比且发生变化 → 热应用生效，不需重启；
+    /// - 前后摘要均可比但**未变化** → 热应用没接住，回退 `stop`无——此时 dsh 从未被停过，
+    ///   直接 `restart` 一次把新状态装进进程；
+    /// - 摘要不可用（dump 失败）→ **不重启**：磁盘已改对，且用户要求不中断；只提示。
+    fn finish(self, process: Option<&Arc<ProcessManager>>, logger: &Arc<Logger>) -> reload::ReloadPlan {
+        if self.plan != reload::ReloadPlan::HotApply {
+            if self.plan == reload::ReloadPlan::RestartTransaction {
+                restart_if_needed(process, logger, self.was_running);
+            }
+            return self.plan;
+        }
+        let after = reload::live_digest();
+        match (self.before.as_deref(), after.as_deref()) {
+            (Some(before), Some(after)) if reload::change_applied(Some(before), Some(after)) => {
+                logger.info("已校验：变更已进入 dsh 的 live 配置树（热应用生效，无需重启）");
+                reload::ReloadPlan::HotApply
+            }
+            (Some(_), Some(_)) => {
+                logger.warn(
+                    "热应用校验未通过（live 配置树未变化）：重启 dsh 以对齐磁盘状态…",
+                );
+                reload_if_started(process, logger);
+                reload::ReloadPlan::RestartTransaction
+            }
+            _ => {
+                logger.warn(
+                    "无法校验热应用是否生效（live 摘要不可用）；变更已落盘，\
+                     若界面状态未刷新请手动重启 dsh",
+                );
+                reload::ReloadPlan::HotApply
+            }
+        }
+    }
+
+    /// 失败回滚后的收尾：只有重启事务需要把（已被停掉的）dsh 拉回磁盘真实状态。
+    ///
+    /// 热应用/仅落盘路径下 dsh 从未被停过，官方 watcher 会自行收敛，不做无谓重启
+    ///（保留审计 BUG-2 的语义：回滚后不要留下误导性的「dsh 已启动」日志）。
+    fn finish_after_rollback(self, process: Option<&Arc<ProcessManager>>, logger: &Arc<Logger>) {
+        if self.plan == reload::ReloadPlan::RestartTransaction {
+            logger.warn("回滚未完全还原，重启 dsh 以对齐磁盘状态…");
+            restart_if_needed(process, logger, self.was_running);
+        } else {
+            logger.info("回滚完成；dsh 未受影响（热应用路径无需重启）");
+        }
+    }
+}
+
+/// 把 dsh 重启到新的磁盘状态（用于「热应用校验未通过」与「回滚后对齐」）。
+///
+/// **不能用 `ProcessManager::start`**：`start_locked` 对
+/// `Running | Starting | Stopping` 直接拒绝（"dsh 正在运行或切换中"）。
+/// 热应用路径下 dsh **一直在跑**（这正是热应用的前提），因此 `start` 必然失败。
+/// `restart` 才是正确入口（内部 stop → start，且对已停止的实例幂等）。
+fn reload_if_started(process: Option<&Arc<ProcessManager>>, logger: &Arc<Logger>) {
+    let Some(process) = process else {
+        return;
+    };
+    match process.restart() {
+        Ok(()) => logger.info(&format!(
+            "已重启 dsh 以对齐磁盘状态（端口 {}）",
+            process.current_port()
+        )),
+        Err(e) => logger.warn(&format!("对齐重启 dsh 失败（请手动启动）: {e}")),
+    }
+}
+
 /// 以流式方式运行 `dsh plugin --profile <p> <args...>`。
 ///
 /// BUG-3b（审计）：若用户配置了 npm 镜像源，且本次操作会访问 registry，
@@ -1183,7 +1454,10 @@ pub fn install(
         backup.display()
     ));
 
-    let was_running = stop_if_running(process, logger);
+    // v0.9.13：按 dsh 0.1.7 官方语义选择生效方式——profile 层 HMR 可用时**不停止** dsh
+    // （官方 watcher 含 package.json 的 bundles 成员热重载），仅 HMR 不可用才走
+    // stop → apply → start 事务。详见 `reload.rs` 模块头的源码证据。
+    let apply = ApplyContext::begin(process, logger);
     logger.progress("plugin", InstallPhase::Prepare, 5, "准备安装插件…");
     let args = vec!["add".to_string(), spec_value.clone()];
     if let Err(error) = run_plugin_forward(profile_name, &args, logger) {
@@ -1195,10 +1469,9 @@ pub fn install(
         // 磁盘上的真实状态。
         let rollback_ok = rollback_after_failed_official_op(profile_name, &backup, &targets, logger);
         if !rollback_ok {
-            logger.warn("回滚未完全还原，重启 dsh 以对齐磁盘状态…");
-            restart_if_needed(process, logger, was_running);
-        } else if was_running {
-            logger.info("回滚完成，dsh 保持未运行状态（未做无谓重启）");
+            apply.finish_after_rollback(process, logger);
+        } else {
+            logger.info("回滚完成，未做无谓重启");
         }
         return Err(PluginError::verification(format!(
             "插件安装失败（已回滚）: {error}"
@@ -1229,7 +1502,7 @@ pub fn install(
         let after = profile::read_manifest(&dir)?;
         if !after.bundles.iter().any(|item| item == &package) {
             rollback_after_failed_official_op(profile_name, &backup, &targets, logger);
-            restart_if_needed(process, logger, was_running);
+            apply.finish_after_rollback(process, logger);
             return Err(PluginError::verification(format!(
                 "{package} 未被 dsh 对账进 dsh.profile.bundles（已回滚）"
             )));
@@ -1261,14 +1534,27 @@ pub fn install(
     }
 
     logger.progress("plugin", InstallPhase::Done, 100, "插件安装完成");
-    let restarted = restart_if_needed(process, logger, was_running);
+    let plan = apply.finish(process, logger);
     let message = format!(
-        "已安装 {package}（{}）{}",
-        if declares { "bundle 层已激活" } else { "普通依赖，不贡献层" },
-        if restarted { "；dsh 已重启" } else { "" }
+        "已安装 {package}（{}）· {}",
+        if declares {
+            "bundle 层已激活"
+        } else {
+            "普通依赖，不贡献层"
+        },
+        reload_effect_text(plan)
     );
     logger.info(&message);
-    Ok(OpResult::changed(message, restarted, Some(package)))
+    Ok(OpResult::changed_with(plan, message, Some(package)))
+}
+
+/// 把生效方式翻成用户可读的效果说明（统一口径，避免各调用点文案漂移）。
+fn reload_effect_text(plan: reload::ReloadPlan) -> &'static str {
+    match plan {
+        reload::ReloadPlan::HotApply => "已热应用，无需重启（当前会话未中断）",
+        reload::ReloadPlan::DiskOnly => "已落盘，下次启动 dsh 即加载",
+        reload::ReloadPlan::RestartTransaction => "dsh 已重启",
+    }
 }
 
 /// 卸载插件（幂等：未安装 → unchanged）。
@@ -1336,12 +1622,15 @@ pub fn uninstall(
         saved.len(),
         backup.display()
     ));
-    let was_running = stop_if_running(process, logger);
+    // v0.9.13：与安装同理——HMR 可用时不停止 dsh（官方 watcher 含 bundles 成员热重载）。
+    // 注意：卸载在**同一事务内**既改 package.json（bundle 成员）又改 cordis.patch.yml
+    //（清理受管条目），两者均在官方 watcher 的监听范围内。
+    let apply = ApplyContext::begin(process, logger);
     let args = vec!["remove".to_string(), package.to_string()];
     if let Err(error) = run_plugin_forward(profile_name, &args, logger) {
         logger.error(&format!("插件卸载失败，开始回滚：{error}"));
         rollback_after_failed_official_op(profile_name, &backup, &targets, logger);
-        restart_if_needed(process, logger, was_running);
+        apply.finish_after_rollback(process, logger);
         return Err(PluginError::verification(format!(
             "插件卸载失败（已回滚）: {error}"
         )));
@@ -1353,7 +1642,7 @@ pub fn uninstall(
         || after.bundles.iter().any(|item| item == package)
     {
         rollback_after_failed_official_op(profile_name, &backup, &targets, logger);
-        restart_if_needed(process, logger, was_running);
+        apply.finish_after_rollback(process, logger);
         return Err(PluginError::verification(format!(
             "{package} 仍留在 profile 依赖或 bundles 中（已回滚）"
         )));
@@ -1371,13 +1660,12 @@ pub fn uninstall(
         logger.warn(&format!("保存插件注册表失败: {e}"));
     }
 
-    let restarted = restart_if_needed(process, logger, was_running);
-    let message = format!(
-        "已卸载 {package}{}",
-        if restarted { "；dsh 已重启" } else { "" }
-    );
+    // 校验时机在**清理受管条目之后**：卸载同时改了 manifest 与 patch 两处，
+    // 两处都写完才算变更完成（否则会把中间态误认为已生效）。
+    let plan = apply.finish(process, logger);
+    let message = format!("已卸载 {package} · {}", reload_effect_text(plan));
     logger.info(&message);
-    Ok(OpResult::changed(message, restarted, Some(package.to_string())))
+    Ok(OpResult::changed_with(plan, message, Some(package.to_string())))
 }
 
 /// 收敛：重新对账 bundles，并把注册表中的期望态重新应用一遍。
@@ -1475,21 +1763,7 @@ pub fn handle_boot_failure(logger: &Arc<Logger>) -> Option<String> {
         }
         return None;
     }
-    let registry = Registry::load(dshhome::MANAGED_PROFILE);
-    let mut matched: Option<String> = None;
-    'outer: for record in &registry.plugins {
-        if record.protected {
-            continue;
-        }
-        let candidates = std::iter::once(record.package.clone()).chain(record.rows.iter().cloned());
-        for candidate in candidates {
-            if candidate.len() >= 4 && tail.contains(&candidate) {
-                matched = Some(record.package.clone());
-                break 'outer;
-            }
-        }
-    }
-    let package = matched?;
+    let package = attribute_from_stderr_tail(logger)?;
     logger.warn(&format!(
         "启动失败：stderr 命中插件 {package}，尝试隔离（禁用其行）…"
     ));
@@ -1513,6 +1787,107 @@ pub fn handle_boot_failure(logger: &Arc<Logger>) -> Option<String> {
             None
         }
     }
+}
+
+/// 纯函数：在 dsh stderr 尾部文本中匹配**最可能是真因**的非受保护插件。
+///
+/// 抽为纯函数是必要的：两条排查路径（进程崩溃 / 端口就绪但条目 pending）
+/// 与「写注册表 lastError」都要用同一套匹配规则，若各自实现会逐渐漂移。
+///
+/// 多个命中时（依赖链上一个错误会在多个堆栈里出现）优先取**「自身报错」
+/// 形态**的那个（`<id> (<pkg>): <Error>`）——它才是真因，其余往往只是被
+/// 阻塞的下游（pending）。
+fn match_plugin_in_tail(tail: &str, registry: &Registry) -> Option<String> {
+    let mut hits: Vec<(String, bool)> = Vec::new();
+    for record in &registry.plugins {
+        if record.protected {
+            continue;
+        }
+        let candidates = std::iter::once(record.package.clone()).chain(record.rows.iter().cloned());
+        let mut hit = false;
+        for candidate in candidates {
+            if candidate.len() >= 4 && tail.contains(&candidate) {
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            // 是否以「<pkg>: <Error>」形态（自身报错）出现——这是真因的强信号。
+            let errored = tail
+                .lines()
+                .any(|line| line.contains(&record.package) && line.contains("Error"));
+            hits.push((record.package.clone(), errored));
+        }
+    }
+    // 自身报错的包优先；同等条件下保留注册表顺序（稳定）。
+    hits.sort_by_key(|(_, errored)| !*errored);
+    hits.into_iter().next().map(|(package, _)| package)
+}
+
+/// 从 dsh stderr 尾部归因到**具体插件**（两条排查路径共用的唯一实现）。
+///
+/// 匹配规则（与调用路径的语义保持一致）：
+/// 1. 只取 stderr 尾部 32KB（避免大文件拖慢启动路径）；
+/// 2. 匹配规则见 [`match_plugin_in_tail`]。
+///
+/// tail 为空时返回 `None` 并记一条 warn。
+fn attribute_from_stderr_tail(logger: &Arc<Logger>) -> Option<String> {
+    let stderr = std::fs::read_to_string(crate::core::process::dsh_stderr_path())
+        .unwrap_or_default();
+    let tail: String = {
+        let chars: Vec<char> = stderr.chars().collect();
+        let start = chars.len().saturating_sub(32 * 1024);
+        chars[start..].iter().collect()
+    };
+    if tail.trim().is_empty() {
+        logger.warn("dsh stderr 为空，无法归因插件");
+        return None;
+    }
+    match_plugin_in_tail(&tail, &Registry::load(dshhome::MANAGED_PROFILE))
+}
+
+/// 将「未激活条目」的归因结果写入插件注册表的 `lastError`，让插件面板能显示
+/// 「该插件在当前 dsh 版本下激活失败」及原文错误（v0.9.12）。
+///
+/// 为何需要：`lastError` 栏位已存在且在面板渲染，以前只有安装/同步失败会写；
+/// 而 2026-09-22 现场的真因（`dsh-mnemon` 调 0.1.7 已移除的 `ctx.settings.register`）
+/// 只存在于 dsh 的 stderr 日志里，面板上一片正常（`quarantine=false`、`lastError=null`），
+/// 用户完全看不出是哪个插件坏了。
+///
+/// `package` 由调用方（已完成归因的对账路径）传入，避免重复读 stderr；
+/// 只写 `lastError`，**不改启停状态**（禁用与否由用户决定，与
+/// [`attribute_inactive_entries`] 的「只归因不自动改动」一致）。
+/// @returns 是否真正写盘
+pub fn record_activation_error(package: &str, error: &str) -> bool {
+    let mut registry = Registry::load(dshhome::MANAGED_PROFILE);
+    let Some(record) = registry
+        .plugins
+        .iter_mut()
+        .find(|record| record.package == package)
+    else {
+        return false;
+    };
+    let message = format!("启动时激活失败（可能与当前 dsh 版本不兼容）：{error}");
+    if record.last_error.as_deref() == Some(message.as_str()) {
+        return false; // 幂等：内容未变则不落盘
+    }
+    record.last_error = Some(message);
+    registry.save().is_ok()
+}
+
+/// 将 dsh stderr 的「未激活条目」归因到具体插件（v0.9.12）。
+///
+/// 与 [`handle_boot_failure`] 的区别（以及为何需要两个入口）：
+/// - `handle_boot_failure`：**进程崩溃**（端口未监听）路径，命中后自动**隔离**
+///   （禁用插件行）。那条路径有「启动彻底失败」作为症状，自动动作风险可控。
+/// - 本函数：**进程已就绪但条目 pending** 路径（dsh 正常监听端口，仅个别插件
+///   激活失败）。此处**只归因、不自动改动**——因为此时的 pending 常常是
+///   「插件 API 与当前 dsh 版本不兼容」，而禁用哪些行是用户的决定（可能同时有
+///   多个插件受阻），启动器不得静默改用户配置。
+///
+/// @returns 命中的包名（未命中返回 None）
+pub fn attribute_inactive_entries(logger: &Arc<Logger>) -> Option<String> {
+    attribute_from_stderr_tail(logger)
 }
 
 /// upstream 插件同步（`apply=false` 时只做检查与计划）。
@@ -1729,6 +2104,46 @@ pub fn sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v0.9.12：插件归因匹配的回归（2026-09-22 真实现场形态）。
+    ///
+    /// 关键在于**首选真因**：同一份 stderr 里既有报错插件（dsh-mnemon，带
+    /// `TypeError`），也有被它阻塞的 pending 条目（它的子包）。旧实现按注册表顺序
+    /// 取首个命中，可能把被阻塞的下游当成因，把用户引向错的方向。
+    #[test]
+    fn test_match_plugin_in_tail_prefers_errored_package() {
+        let registry = Registry {
+            schema_version: registry::SCHEMA_VERSION,
+            profile: "web".to_string(),
+            plugins: vec![
+                // 注册表顺序刻意把“被阻塞的下游”放在前面（复现旧实现的错误选择）
+                PluginRecord::new("dsh-mnemon-source-runtime"),
+                PluginRecord::new("dsh-mnemon"),
+                PluginRecord::new("@deepseek-ai/dsh-base"), // 受保护（本不应入选）
+            ],
+        };
+        let tail = "dsh: warning: 5 entries did not activate\n\
+            mnemon-source-runtime (dsh-mnemon-source-runtime): pending (waiting for service: mnemonMemory)\n\
+            mnemon (dsh-mnemon): TypeError: ctx.settings.register is not a function\n\
+            at new MemoryPluginManagement (file:///C:/…/dsh-mnemon/lib/index.js:8455:32)\n";
+        assert_eq!(
+            match_plugin_in_tail(tail, &registry),
+            Some("dsh-mnemon".to_string()),
+            "必须选中自身报错的包，而不是被阻塞的 pending 子包"
+        );
+        // 未出现在 stderr 中的包不得被误报
+        let quiet = "dsh: warning: 1 entry did not activate\n";
+        assert_eq!(match_plugin_in_tail(quiet, &registry), None);
+        // 仅出现行 id（而非包名）也必须能命中（rows 也参与匹配）
+        let mut with_rows = registry.clone();
+        with_rows.plugins[1].rows = vec!["mnemon-bundle".to_string()];
+        let by_row = "dsh: warning: 1 entry did not activate\n\
+            x (mnemon-bundle): Error: boom\n";
+        assert_eq!(
+            match_plugin_in_tail(by_row, &with_rows),
+            Some("dsh-mnemon".to_string())
+        );
+    }
 
     /// BUG-3b（审计）：镜像注入的适用性判定（不依赖真实全局配置）。
     #[test]
@@ -2044,6 +2459,8 @@ mod tests {
                     id: id.to_string(),
                     name: None,
                     disabled: disabled.map(dump::DisabledValue::Bool),
+                    nested: false,
+                    group: false,
                 })
                 .collect(),
         }

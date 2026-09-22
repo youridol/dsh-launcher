@@ -75,10 +75,16 @@ fn dump_to_state_pipeline() {
     // 对未安装插件启停 → 非法
     let err = state::validate(PluginAction::Disable, PluginState::Uninstalled, &[]).unwrap_err();
     assert_eq!(err.kind, PluginErrorKind::IllegalTransition);
-    // 对全表达式行启停 → 非法
-    let err = state::validate(PluginAction::Enable, PluginState::Enabled, &[RowState::Expression])
-        .unwrap_err();
-    assert_eq!(err.kind, PluginErrorKind::IllegalTransition);
+    // v0.9.14：对「全部行不可按 id 寻址」的插件启停 → **合法**（改走官方层成员通道）。
+    //
+    // 旧实现在此返回 IllegalTransition（"[2] 全部行由 !!js 表达式控制 disabled，
+    // 启动器拒绝覆盖"），而官方有独立通道：把包名从 `dsh.profile.bundles` 移除
+    //（`dsh-plugin-manager::setBundleEnabled`，`operations.ts` 注释原文
+    // "Turning it off uses `PluginManager.remove()` … it stays off …"）。
+    // 真实案例：`dsh-mnemon` 只有一个 group 行 + 8 个嵌套行，旧实现下**永远无法停用**。
+    assert!(state::validate(PluginAction::Enable, PluginState::Enabled, &[RowState::Expression]).is_ok());
+    assert!(state::validate(PluginAction::Disable, PluginState::Enabled, &[RowState::Nested]).is_ok());
+    assert!(state::validate(PluginAction::Disable, PluginState::Enabled, &[RowState::Group]).is_ok());
 }
 
 #[test]

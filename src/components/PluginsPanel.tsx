@@ -23,6 +23,7 @@ import {
   type PluginList,
   type PluginOrigin,
   type PluginView,
+  type RowView,
   type SyncReport,
 } from "@/lib/tauri";
 import { toast } from "sonner";
@@ -41,6 +42,27 @@ function stateVariant(state: PluginView["state"]) {
       return "destructive" as const;
   }
 }
+
+// 行状态的中文标签与说明（v0.9.14 加入 group / nested）。
+//
+// 为何需要 hint：不可按 id 停用的行（表达式 / 嵌套 / group）在界面上必须能自我解释 ——
+// 否则用户看到「表达式」徽章却不知道该插件的停用走的是「层成员」通道
+//（`dsh-mnemon` 就是这种形态：一个 group 行 + 8 个嵌套行）。
+const ROW_STATE_LABEL: Record<RowView["state"], string> = {
+  enabled: "启用",
+  disabled: "禁用",
+  expression: "表达式",
+  nested: "嵌套",
+  group: "分组",
+};
+
+const ROW_STATE_HINT: Record<RowView["state"], string> = {
+  enabled: "该行启用",
+  disabled: "该行被字面禁用",
+  expression: "disabled 由 !!js 表达式决定，启动器不覆盖该行",
+  nested: "嵌套在分组行的 config 内，不能按 id 单独停用",
+  group: "分组行（group: true），不能按 id 单独停用",
+};
 
 function stateLabel(state: PluginView["state"]) {
   switch (state) {
@@ -395,12 +417,9 @@ export default function PluginsPanel() {
                                   ? "secondary"
                                   : "outline"
                             }
+                            title={ROW_STATE_HINT[row.state]}
                           >
-                            {row.state === "enabled"
-                              ? "启用"
-                              : row.state === "disabled"
-                                ? "禁用"
-                                : "表达式"}
+                            {ROW_STATE_LABEL[row.state]}
                           </Badge>
                           <span className="text-foreground">{row.id}</span>
                           {row.name && <span className="truncate">{row.name}</span>}

@@ -1,5 +1,190 @@
 # Changelog
 
+## [0.9.14] - 2026-09-22
+
+### 修复（停用 dsh-mnemon 报 `[2] …全部行由 !!js 表达式控制 disabled，启动器拒绝覆盖`）
+
+- 现象（用户报告）：插件面板点停用 `dsh-mnemon@0.5.12`，报
+  `[2] 该插件的全部行由 !!js 表达式控制 disabled，启动器拒绝覆盖` → **无法停用**。
+- 定性（回答「插件问题还是启动器问题」）：**是 dsh-launcher 的问题**。
+  插件本身没有缺陷 —— 它按官方支持的方式声明 patch；官方有自己的停用通道。
+- 根因（逐条核对已安装包源码 + 真机 dump）：
+  - `dsh-mnemon` 的 profile patch 只贡献**一个顶层行**：
+    ```yaml
+    # == dsh-mnemon
+    - id: mnemon-bundle
+      name: cordis:group      # group 行
+      group: true
+      disabled: !!js >-       # 表达式：跟随核心行 mnemon 的启用态
+        ((entry) => …)([...loader.entries()].find(entry => entry.options.id === 'mnemon'))
+      config:                 # ← 真正的 8 个插件行全在这里（嵌套）
+        - id: mnemon
+          name: dsh-mnemon
+        - id: mnemon-source-runtime
+          …
+    ```
+  - 启动器只采集顶层 `- id:` → 该插件「全部行」= 那一个表达式 group 行 →
+    命中旧判据「全部行由 `!!js` 控制」→ 直接 `IllegalTransition`（退出码 2）。
+  - **官方对此有独立通道**：`dsh-plugin-manager::setBundleEnabled(name, false)`
+    即把包名从 `dsh.profile.bundles` 移除（依赖保留），其 `operations.ts` 注释原文：
+    *"Turning it off uses `PluginManager.remove()`; … it stays off … on the next boot."*，
+    并明确指出「补丁编辑」与「插件开关」是**两条独立通道**，官方不要求补丁行可寻址。
+    旧实现只认通道①，于是这类插件在启动器里**永远无法停用**。
+- 修复（两条通道，按行可寻址性选择）：
+  1. **解析器**（`dump.rs`）：开始采集**嵌套行**并识别 `group: true`。新增
+     `DumpRow.nested` / `DumpRow.group`；`parse_dump` 改为按**相对缩进**判定行属性
+     （旧实现只认绝对 2 空格，嵌套行连 `name` 都读不到）。
+     `rows_of_owner` 语义**逐字节不变**（仍只含顶层行，避免影响影子恢复等既有逻辑），
+     新增 `all_rows_of_owner` 供可寻址性判定使用。
+  2. **状态机**（`state.rs`）：`RowState` 新增 `Nested` / `Group` 两个结构态 +
+     `is_directly_addressable()`；`validate` **不再拒绝**「全部行不可寻址」的插件
+     （旧实现直接返回退出码 2，正是本 BUG 的门）。
+  3. **服务层**（`plugin/mod.rs`）：新增两层通道。存在可按 id 寻址的行 → 走补丁层
+     （原行为，含影子恢复）；否则 → 走官方**层成员**通道，并在日志中说明原因。
+     新增 `unreachable_rows_reason()` 把「group / 嵌套 / 表达式」翻成可读理由。
+  4. **manifest 写入**（`profile.rs::set_bundle_selected`）：**局部原子编辑**
+     `dsh.profile.bundles` —— 只替换该数组的字节区间，`dependencies`、`patchReload`、
+     未知字段与缩进风格逐字节保留（整体重写会丢掉用户手工字段）。结构异常时
+     fail loud 且**不写盘**。
+  5. **状态如实上报**（`derive_state`）：层被移除时必须报 `disabled`。旧实现对
+     「依赖在但不在 bundles」一律返回 `Enabled`（待对账语义），会让 UI 在用户刚点完
+     停用后仍显示「已启用」。现在按「全部行不可寻址」区分两种成因。
+  6. **UI**（`PluginsPanel.tsx` / `tauri.ts`）：`RowState` 增加 `nested` / `group`，
+     行徽章新增中文标签与悬浮说明，让「为何不能按 id 停用」在界面上自我解释。
+- 自测发现的次生缺陷（已修）：
+  - `render_bundles_array` 首版生成尾随逗号（`… "dshmarket",
+]`）→ 解析器报
+    `trailing comma`。被本文件新增的 manifest 单测当场抓到。
+- 测试：lib 单测 241 → 249；新增离线集成测试 `plugin_unaddressable_disable_test`
+  （4 项，用**真实 `--dump-config` 全量快照**做 fixture）；新增真机只读探针
+  `plugin_disable_real_profile_probe`；`dump.rs` 增 3 项嵌套行解析回归；
+  `profile.rs` 增 5 项 manifest 写入回归（含幂等 / 保留其它字段 / 空数组 / fail-loud）；
+  `plugin_pipeline_test` 与 `state.rs` 的旧「全表达式 → 非法」断言已按新契约更新。
+- 真机验证（`plugin_disable_real_profile_probe`）：
+  ```
+  dsh-mnemon 顶层行: ["mnemon-bundle"]
+  dsh-mnemon 全部行（含嵌套）: ["mnemon-bundle", "mnemon", "mnemon-source-runtime",
+    "mnemon-source-documents", "mnemon-source-memory-spaces",
+    "mnemon-strategy-default-three-tier", "mnemon-strategy-auto-capture",
+    "mnemon-strategy-light-context", "mnemon-strategy-scoped"]
+  行状态: [Group, Nested × 8]
+  派生状态: Enabled   →  停用校验放行（修复前返回退出码 2）
+  ```
+- 文档：ADR-0005 新增 D3b（两条通道及其官方依据）。
+
+## [0.9.13] - 2026-09-22
+
+### 变更（插件管理对齐 dsh 0.1.7-alpha.1：启动前/中/后都能停用、卸载，且不中断会话）
+
+- 需求（用户提出）：按 deepseek-harness `0.1.7-alpha.1` 的插件管理方式，**启动前、启动中、
+  启动后都能停用/卸载插件**。
+- 核对官方机制（逐条读已安装包源码）后发现启动器**没有用上 0.1.7 的重载契约**：
+  - `@deepseek-ai/dsh-hmr` 的 `ProfileHmr` **同时监听 profile `package.json`**：
+    `const manifestPath = join(profile.dir, "package.json")` →
+    `await this.watchConfig(manifestPath, () => refresh(true))`，`refresh` 重读
+    `dsh.profile.bundles` 并执行 `reconcileProfilePatches` 热应用。
+  - 官方 `@deepseek-ai/dsh-plugin-manager` 据此决定结果：`application` 初值为
+    `hmr !== void 0 ? "applied" : "restart-required"`；且 `removeBundle` 只在
+    **`hmr` 不可用**时才抛 `ManagementFailure("stop-profile")`。
+  - 即 **0.1.7 下载/卸载 bundle 成员在 HMR 可用时就是热重载，不需要重启**；
+    ADR-0005 D7 依据的 README「bundle 成员变更 = 需要重启」口径已不完整。
+- 修复（三处缺陷）：
+  1. **装卸一律强停强启**：旧实现 `stop_if_running` → 官方操作 → `restart_if_needed`，
+     运行中装卸会**直接杀掉用户正在用的会话**，而官方机制本来不需要。
+  2. **启动中操作插件会杀掉冷启动实例**：`stop_if_running` 覆盖 `Running | Starting`。
+  3. **本机 HMR 判定曾写错**（自测捕获）：初稿按 dump 的**段 owner** 匹配
+     `@deepseek-ai/dsh-hmr`，但真实 dump 里 HMR 行由 `@deepseek-ai/dsh-base` 段声明、
+     `@deepseek-ai/dsh-hmr` 是该行的 `name` → 真实环境恒判不可用。已改为按**行的 name**
+     匹配（`hmr_live_probe` 真机探针修正并锁定）。
+- 实现：新增 `core/plugin/reload.rs`（纯判定 + 只读探测）与 `mod.rs::ApplyContext`（编排）：
+  - `HotApply`：dsh 存活且 HMR 可用 → **不停止、不重启**，操作后用 `dsh --dump-config`
+    配置摘要校验变更确已进入 live 树；未通过则自动重启对齐。
+  - `DiskOnly`：dsh 未运行 → **不停止、不启动**（纯磁盘变更，下次启动即加载）。
+  - `RestartTransaction`：HMR 不可用 → 官方 stop → 变更 → start 事务（旧行为）。
+  - `Starting` 与 `Running` 同等视为存活态（不再误杀冷启动）。
+  - 修复自测发现的次生缺陷：对齐重启曾误用 `ProcessManager::start`（对 `Running` 直接
+    拒绝），已改为 `restart`。
+- API 契约：`OpResult` 新增 `reload: "hot-apply" | "disk-only" | "restart-required"`
+  （前后端字段集合由 `contract_types_test` 对账）；操作消息统一为
+  「已热应用，无需重启（当前会话未中断）」/「已落盘，下次启动 dsh 即加载」/「dsh 已重启」。
+- 文档：ADR-0005 D7 修订（含源码证据与修订说明）、`docs/DESIGN.md` 模块表与插件条目、
+  `cli.rs` 用法说明。
+- 测试：lib 单测 233 → 241；新增两个离线集成测试文件
+  `hmr_reload_test`（4 项，用**真实 `--dump-config` 快照**做 fixture，含「按 owner 匹配」
+  的反向哨兵）与 `hmr_live_probe`（真机只读探针，`DSH_LAUNCHER_E2E` 控制）；
+  `concurrency_test` 增 `restart` 幂等回归（8 项）。
+- 真机验证：`hmr_live_probe` 实测 `HMR 行: 段=@deepseek-ai/dsh-base id=hmr
+  disabled=Some(Expression("!!js '!ctx.get(''profileContext'')'"))`，`hmr_available = true`。
+
+## [0.9.12] - 2026-09-22
+
+### 修复（更新 deepseek-harness 到 0.1.7-alpha.1 后功能反复重启；第三方插件报错不可见）
+
+- 现象（用户报告 + 日志取证）：升级到 dsh `0.1.7-alpha.1` 后启动器连续自动重启，
+  日志出现 `dsh: warning: 5 entries did not activate` 与
+  `mnemon (dsh-mnemon): TypeError: ctx.settings.register is not a function`。
+- 根因（完整证据链）：
+  - dsh 0.1.7 把 `ctx.settings` 从「注册式」改为 `SettingsForms`（只有
+    `describe/update/replace/mutate/configure`），第三方插件 `dsh-mnemon@0.5.12`
+    仍调用已移除的 `ctx.settings.register` → `mnemonMemory` 服务未注册 →
+    4 个 `mnemon-*` 条目 `pending (waiting for service: mnemonMemory)` →
+    `5 entries did not activate`。
+  - 启动器侧机制缺陷（这才是「反复重启」的来源）：`process.rs` 的启动健康审查
+    把 pending 当成**瞬时**故障（原注释假设成因是强杀残留 + pnpm 中间态），
+    每轮启动都请求一次自动重启。但本例成因是**持久性**的插件↔dsh 版本不兼容，
+    3 次重启必然全部失败 —— 用户看到的就是「功能反复重启」。
+  - 计数是**生命周期终身累计**：满 3 次后，之后任何**无关的**单条 pending 也永不
+    再重启（静默降级，功能缺失却无任何提示）。
+  - 归因缺失：`consume_pending_restart_request` 只打一句「已达上限，请按日志排查」，
+    从不做归因；`plugin::handle_boot_failure` 只在**进程崩溃**（端口未监听）时才走。
+    于是「端口正常但条目 pending」这条路径永远不告诉用户是哪个插件坏了。
+  - 明细不全：旧扫描函数的 `"): failed"` 判据 dsh 从不输出（失败条目渲染为
+    `: <Error>`），且不收集条目后的错误堆栈 —— 归因的唯一线索被丢弃。
+- 修复：
+  - **同因即停**（核心）：新增「未激活条目签名」（条目集合 + 描述，忽略行序与堆栈
+    路径），与上一轮启动比对。同一成因第二次出现即判定为持久性故障，**立即停止重启**
+    并归因（不再白白跑满 3 次）。决策抽为纯函数 `pending_restart_decision`。
+  - **归因闭环**：新增 `parse_inactive_report` / `attribute_inactive_entries`，
+    在「端口就绪但条目 pending」路径上也定位到具体插件，并把插件自身错误写入
+    日志（`未激活条目的直接错误：…`）与插件注册表 `lastError`（插件面板原本就有该列，
+    用户无须翻日志）。统一复用 `match_plugin_in_tail`，并在多命中时优先**自身报错**
+    的包而不是被阻塞的 pending 下游。
+  - **解析修正**：明细收集改为「汇总行 + 条目行 + 随后的缩进堆栈行」，
+    同时修正死判据（`: <Error>` 形态也算未激活条目）。
+  - **日志修正**：删除因续行导致的 21 个连续空格；启动审查文案不再预设
+    「请求自动重启一次」（改为由对账线程按签名判定），避免误导用户以为
+    启动器在正常修复。
+- 测试：lib 单测 226 → 233（新增签名稳定性、真因提取、决策表、心跳曲线契约、
+  `isqrt` 边界）；新增离线集成测试 `startup_inactive_entries_test`（3 项，
+  用 2026-09-22 **真实捕获的 stderr** 现场样本，用户名已脱敏，随仓库入库）。
+- 用户侧处置（日志与插件面板均会提示）：在「插件」面板禁用 `dsh-mnemon`，
+  或升级到支持 dsh 0.1.7 的版本；修好后点「启动」即可恢复，无须重装 dsh。
+
+### 修复（npm 通道安装时进度条不正常）
+
+- 现象（用户报告）：npm 通道安装时钟停住的进度条，长时间不动后直接跳 100%。
+- 根因（实测取证）：npm 11 的进度条是 **TTY-only** 的 stderr gauge
+  （`npm/lib/utils/display.js` → `new Progress({ stream: stderr })`），管道重定向下
+  **一行也不输出**；启动器旧实现按「非 warn 行数 × 2%」步进，而真实 dsh 安装
+  （`added 28 packages … in 2m`）非 warn 行只有 3 行 → 进度条停在 ~6% 近 2 分钟后
+  直接跳 100%。
+- 修复：改为**心跳估时 + 阶段预算**（`spawn_npm_heartbeat`）：
+  - 点击后立即推 `install/1%`（不再有 1 秒静止）；
+  - 心跳每秒推一次，曲线 `1 + isqrt(t·169)/2`（≈ `1 + 6.5·√t`），
+    实测点位 1s→7%、60s→51%、120s→72%、180s→88%、~196s 后封顶 92%；
+  - 行回调仅在确有输出时抬升（不再把行数当唯一来源）；
+  - 真实完成由 `Done/100` 收尾 —— 曲线**永不触及 100**，不产生「已完成」假象。
+  - 曲线契约由单测锁定：单调不减、前 3 分钟单次平台期 ≤ 4s、永不触及 100、
+    1 分钟过半、2 分钟过 2/3、超长有界。
+- 验证：以真实安装耗时（73s）驱动两条曲线对比 —— 旧实现最大停滞 ≈ 66s，
+  新实现 ≈ 2s（诊断脚本一次性使用，不留入库产物）。
+
+### 附：本次验证结果
+
+- `cargo check --all-targets` 0 错误 0 警告；`cargo test --lib` 233/233；
+- 13 个离线集成测试文件 + 新增 `startup_inactive_entries_test` 全部通过；
+- `npx tsc --noEmit` 与 `npx tsc -p tsconfig.node.json --noEmit` 退出码 0。
+
 ## [0.9.11] - 2026-09-19
 
 ### 修复（npm 版本下插件面板 `dsh --dump-config` 报「系统找不到指定的路径」）

@@ -38,7 +38,19 @@
 **启停 vs 装卸的关键边界**（`$DSH_SRC/apps/cli/reference/README.md:58`，原文）：
 > "The successful pnpm operation changes the Profile manifest and Bundle list on disk; a running Profile keeps the Bundle set from its current start. **Restart that Profile after adding, removing, or updating a Bundle.** This startup boundary applies to Bundle membership, while **ordinary edits to the Profile or home `cordis.patch.yml` take effect through hot reload.**"
 
-即：**bundle 成员变更 = 需要重启**；**patch 层编辑 = 热重载**。热重载只监听两个用户层文件（profile 与 home 的 `cordis.patch.yml`），`--patch` 覆盖层是启动时一次性解析的（`profile-boot.ts:283-313` 只 `watchUserPatches` 这两个文件；`composeLive` 复用启动时解析的 overlays）。`web` 模板 `patchReload: 'live'`（`profile.ts:115-118`）。
+即：**bundle 成员变更 = 需要重启**；**patch 层编辑 = 热重载**。热重载只监听两个用户层文件（profile 与 home 的 `cordis.patch.yml`），`--patch` 覆盖层是启动时一次性解析的。`web` 模板 `patchReload: 'live'`。
+
+> **v0.9.13 修订（ADR-0005 D7）：上面这条 README 口径已不再完整。**
+> dsh `0.1.7-alpha.1` 的 `@deepseek-ai/dsh-hmr` **把 profile `package.json` 一并纳入监听**——
+> `ProfileHmr` 的 `manifestPath = join(profile.dir, "package.json")` 且
+> `await this.watchConfig(manifestPath, () => refresh(true))`，`refresh` 会重读
+> `dsh.profile.bundles` 并执行 `reconcileProfilePatches` 热应用。官方管理器据 HMR 是否
+> 可用决定结果：`application` 初值 = `hmr !== void 0 ? "applied" : "restart-required"`，
+> 且 `removeBundle` 只在下 `hmr` 不可用时抛 `ManagementFailure("stop-profile")`。
+> 因此 **0.1.7 下「bundle 成员变更」在 HMR 可用时是热重载，不需要重启**；
+> 「需要重启」仅适用于 HMR 不可用（或没有 watcher 的 profile）。
+> 实现与实测证据见 `src-tauri/src/core/plugin/reload.rs` 模块头与
+> `src-tauri/tests/hmr_reload_test.rs`（真实 dump fixture）。
 
 **插件安装/卸载**：`dsh plugin --profile <name> <args...>` 是**唯一的官方依赖变更通道**（`apps/cli/src/plugin.ts:120-163`）：
 1. profile 不存在则用模板初始化（`initProfile`）；
@@ -134,10 +146,11 @@
 | **D1** | 插件 = **profile bundle**（`dsh.profile.bundles` 中的包）。启动器只管理启动器自己启动的 profile（常量 `MANAGED_PROFILE = "web"`），不改 profile 名、不改 `cordis.yml`。 | `dsh web` 的官方别名即 profile `web`；`resolveProfileDir` 拒绝非法名。 |
 | **D2** | **装卸**走官方唯一通道 `dsh plugin --profile web add/remove`；**启停**不走层列表，而走 **patch 层的 `id` + `disabled` 覆盖**。 | `plugin.ts:59-91` 的按状态对账会在任何一次 `dsh plugin` 后把"仅从 bundles 摘掉"的依赖**重新加回**，故"从 bundles 移除"不是稳定的禁用手段；而 `vendor/include/src/index.ts:121-124` 的 `disabled` 覆盖是官方语义。被否：直接改 `dsh.profile.bundles`（被对账回滚）、直接改 `cordis.yml`（每次加载被重写为空）。 |
 | **D3** | 启停写 **profile 自己的 `cordis.patch.yml` 中的受管区块**（marker 包裹、EOF 追加、原子写、块外字节永不改动），而不是 `--patch` 覆盖层。 | 只有 profile / home 的 `cordis.patch.yml` 会被 `watchUserPatches` 热重载（`profile-boot.ts:283-313`）；`--patch` 是启动时一次性的。profile 级而非 home 级：插件是 profile 私有的，避免其它 profile 出现 `patch: entry X not found` 噪音。 |
+| **D3b**（v0.9.14） | 启停有**两条通道**，按行可寻址性选择：① **补丁层**（D3，写 `disabled`）适用于存在可按 id 寻址行的插件；② **层成员**（把包名从 `dsh.profile.bundles` 移除，依赖保留）适用于全部行不可寻址的插件（`!!js` 表达式行 / 嵌套行 / `group` 行）。两者都不做才报 `IllegalTransition`。 | 官方 `dsh-plugin-manager` 自己的开关就是通道②（`setBundleEnabled`；`operations.ts` 注释原文 *"Turning it off uses `PluginManager.remove()` … it stays off …"*），且明确指出「补丁编辑」与「插件开关」是两条独立通道。禁止通道②会让「一个 group 行 + 成员全嵌套」的插件（实测 `dsh-mnemon`：1 group + 8 nested）在启动器里**永远无法停用**。 |
 | **D4** | 插件状态机为 `uninstalled / plain / enabled / disabled`（`plain` = 已安装但不声明 `dsh.bundle` 的普通依赖，不可启停）。行级状态额外有 `expression`（`disabled` 由 `!!js` 决定，拒绝覆盖）。 | `plugin.ts:70-75` 明确 bundle-less 依赖只装不激活；实测 dump 存在 `disabled: !!js ...`（`bash-sandbox`）。 |
 | **D5** | 幂等由**启动器侧的"目标态 == 现状则不落盘"**保证：`enable/disable/uninstall` 先计算期望状态，与磁盘比对，相同则返回 `unchanged`，不写文件、不发事件、不重启。 | 保证"重复执行无副作用"不依赖 dsh/Loader 对相同 patch 列表的二次应用行为。 |
 | **D6** | upstream 插件由后台同步任务**自动跟踪并自动应用**（默认开）；自研插件（`origin = in-house`：`link:`/`file:`/相对或绝对路径/tarball）**永不被同步任务改动**。git 源一律**钉 commit sha**（`github:owner/repo#<sha>`）。 | 复用 `core/github.rs:31-81,113-146` 的 `git_command/apply_git_auth/ls-remote` 与镜像；`apps/cli/reference/README.md:173` 明确"钉 commit 防止后续 push 悄悄改变运行内容"。 |
-| **D7** | bundle 成员变更后**必须重启 dsh**（stop → 变更 → start 作为一次受管事务）；patch 变更**不重启**（`live` 热重载）。 | `README.md:58` 的启动边界；`web` 模板 `patchReload: live`（`profile.ts:115-118`）。 |
+| **D7** | bundle 成员变更后**必须重启 dsh**（stop → 变更 → start 作为一次受管事务）；patch 变更**不重启**（`live` 热重载）。 | `README.md:58` 的启动边界；`web` 模板 `patchReload: live`（`profile.ts:115-118`）。 **v0.9.13 修订**：dsh 0.1.7-alpha.1 的 `dsh-hmr` 已同时监听 profile `package.json`，故 bundle 成员变更在 HMR 可用时**亦为热重载**；启动器改为「HMR 可用 → 不停止不重启 + 操作后校验；不可用 → 重启事务；dsh 未运行 → 仅落盘」。依据：`dsh-hmr/lib/index.js` 的 `watchConfig(manifestPath)`，`dsh-plugin-manager` 的 `application: hmr ? 'applied' : 'restart-required'` 与 `removeBundle` 的 `stop-profile` 仅限 `hmr === undefined`。 |
 | **D8** | 技能/指令共享以 `%USERPROFILE%\.agents\agent` 为**唯一真源**；两种共享模式：**Mode L**（`~/.dsh/skills` junction + `AGENTS.md`/`CONTEXT.md` 符号链接，默认）与 **Mode C**（写 home 层受管 patch：`skill-filesystem.agentsHome`、`agent-instructions.dshHome`，无链接权限时的降级）。 | Mode L 是本机既有状态、零 dsh 配置；Mode C 的字段来自 `skill-filesystem/src/index.ts:56-57,164` 与 `agent-instructions/src/config.ts:19-20,40-42`。被否：复制文件（违反"避免复制/分叉"）；递归发现 `**/SKILL.md`（dsh 不支持，`skills.md:85`）。 |
 | **D9** | 技能管理**不重建技能目录 UI**。列表/调用继续由 dsh 侧（`ctx.skills`、社区 `skill-explorer`）承担；启动器只负责"共享资源的检测/建立/修复/迁移"与状态展示。 | 复用现有能力，避免与 `@linxin666/dsh-client-ui-skill-explorer` 重复维护。 |
 | **D10** | 新增 **无 GUI CLI**（同一二进制 argv 分发）与 Tauri IPC 两套入口，**共用同一 Rust core**；前端只做薄渲染。 | 让端到端验收可脚本化；业务逻辑集中在 Rust，沿用本仓库"逻辑在 core、组件薄"的既有结构。 |

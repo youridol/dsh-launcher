@@ -25,6 +25,24 @@ pub struct DumpRow {
     pub id: String,
     pub name: Option<String>,
     pub disabled: Option<DisabledValue>,
+    /// 该行是否**嵌套在某个 group 行的 `config` 列表内**（v0.9.14）。
+    ///
+    /// 为何要采集嵌套行：profile patch 只能按 `id` 寻址**顶层**行
+    /// （`applyEntryPatches` 的 `entryMap` 虽递归展开 group，但启动器写下的
+    /// patch 条目一旦把目标锁为 group 行，就无法单独指向其成员）。
+    /// 例如 `dsh-mnemon` 的 patch 只贡献一个顶层 group 行
+    /// `mnemon-bundle`（`disabled` 为 `!!js` 表达式），真正的插件行
+    /// `mnemon` / `mnemon-source-*` 全部嵌套在其 `config` 下 —— 不采集嵌套行，
+    /// 就看不到「该包还有哪些行」，也无法判定它能否用补丁层停用。
+    /// 判定用途见 `state.rs::RowState::Nested` 与 `plugin::set_state_inner`。
+    pub nested: bool,
+    /// 该行是否**声明为 group**（`group: true`，v0.9.14）。
+    ///
+    /// group 行本身不加载模块，它只把 `config` 列表里的子项组织成一个组；
+    /// 官方 `applyEntryPatches` 的 `entryMap` 会递归展开 group，因此**按 id 写 patch
+    /// 仍能命中 group 行本身**，但命中 group 行无法单独停用它的成员。
+    /// 判定用途见 `state.rs::RowState::Group`。
+    pub group: bool,
 }
 
 impl DumpRow {
@@ -54,10 +72,21 @@ pub struct DumpSection {
 }
 
 /// 解析 dump 文本。错误即格式契约破裂，调用方必须降级为只读展示。
+///
+/// 行级语法（v0.9.14 加入嵌套行）：
+///
+/// | 形态 | 缩进 | 说明 |
+/// |---|---|---|
+/// | `- id: <v>` | 0 | 顶层行（patch 可按 id 寻址） |
+/// | `  name: <v>` / `  disabled: <v>` | 居中缩进 = 行缩进 + 2 | 行属性 |
+/// | `- id: <v>` | > 0 | 嵌套行（在某个 group 行的 `config` 列表内，**不可按 id 寻址**） |
+///
+/// 列 0 的非 `- id:` 行仍然是硬错误（fail loud，不回退部分结果）。
 pub fn parse_dump(text: &str) -> Result<Vec<DumpSection>, String> {
     let mut sections: Vec<DumpSection> = Vec::new();
     let mut current_section: Option<usize> = None;
-    let mut current_row: Option<(usize, usize)> = None;
+    // (段下标, 行下标, 该行的缩进)
+    let mut current_row: Option<(usize, usize, usize)> = None;
 
     for (index, raw) in text.lines().enumerate() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -81,54 +110,78 @@ pub fn parse_dump(text: &str) -> Result<Vec<DumpSection>, String> {
             // 普通注释（含启动器自己的 managed 标记）
             continue;
         }
-        if !line.starts_with(' ') {
-            // 列 0：只允许新的顶层行 `- id: <value>`
-            let Some(value) = line.strip_prefix("- id: ") else {
-                return Err(format!(
-                    "dump 第 {line_no} 行为未知的顶层语法（期望 `- id: ...`）：{}",
-                    truncate(line)
-                ));
-            };
+
+        // 列表项（顶层或嵌套）：`- id: <value>`
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim_start();
+        if let Some(value) = trimmed.strip_prefix("- id: ") {
+            if indent == 0 {
+                // 顶层行
+                let Some(section) = current_section else {
+                    return Err(format!(
+                        "dump 第 {line_no} 行出现顶层行但此前没有任何 `# == ` 来源段"
+                    ));
+                };
+                sections[section].rows.push(DumpRow {
+                    id: unquote(value).to_string(),
+                    name: None,
+                    disabled: None,
+                    nested: false,
+                    group: false,
+                });
+                let row = sections[section].rows.len() - 1;
+                current_row = Some((section, row, 0));
+                continue;
+            }
+            // 嵌套行（在某个 group 行的 `config` 列表内）：记录但标记 nested。
+            // 无来源段时视为格式异常（与顶层行同等严格）。
             let Some(section) = current_section else {
                 return Err(format!(
-                    "dump 第 {line_no} 行出现顶层行但此前没有任何 `# == ` 来源段"
+                    "dump 第 {line_no} 行出现嵌套行但此前没有任何 `# == ` 来源段"
                 ));
             };
             sections[section].rows.push(DumpRow {
                 id: unquote(value).to_string(),
                 name: None,
                 disabled: None,
+                nested: true,
+                group: false,
             });
-            current_row = Some((section, sections[section].rows.len() - 1));
+            let row = sections[section].rows.len() - 1;
+            current_row = Some((section, row, indent));
             continue;
         }
-        // 缩进行：只有恰好 2 空格缩进的键值属于"行属性"；更深缩进属于 config。
-        if line.starts_with("  ") && !line.starts_with("   ") {
-            let Some((section, row)) = current_row else {
-                return Err(format!(
-                    "dump 第 {line_no} 行出现行属性但没有对应的顶层行：{}",
-                    truncate(line)
-                ));
-            };
-            let Some((key, value)) = line.trim_start().split_once(':') else {
-                return Err(format!(
-                    "dump 第 {line_no} 行不是 `key: value` 形态：{}",
-                    truncate(line)
-                ));
-            };
-            match key {
-                "name" => {
-                    sections[section].rows[row].name = Some(unquote(value.trim()).to_string())
-                }
-                "disabled" => {
-                    sections[section].rows[row].disabled = Some(parse_disabled(value.trim()))
-                }
-                // config / group / inject / ... 与启停无关，忽略（其嵌套内容缩进更深）
-                _ => {}
+        if indent == 0 {
+            // 列 0：只允许新的顶层行 `- id: <value>`
+            return Err(format!(
+                "dump 第 {line_no} 行为未知的顶层语法（期望 `- id: ...`）：{}",
+                truncate(line)
+            ));
+        }
+
+        // 缩进行：只有「行缩进 + 2」的键值属于“行属性”；更深缩进属于 config。
+        let Some((section, row, row_indent)) = current_row else {
+            // 不属于任何行的缩进行（如 group 的 `config:` 下的非 id 项）：忽略
+            continue;
+        };
+        if indent != row_indent + 2 {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            return Err(format!(
+                "dump 第 {line_no} 行不是 `key: value` 形态：{}",
+                truncate(line)
+            ));
+        };
+        match key {
+            "name" => sections[section].rows[row].name = Some(unquote(value.trim()).to_string()),
+            "disabled" => {
+                sections[section].rows[row].disabled = Some(parse_disabled(value.trim()))
             }
-            continue;
+            "group" => sections[section].rows[row].group = value.trim() == "true",
+            // config / inject / ... 与启停无关，忽略（其嵌套内容缩进更深）
+            _ => {}
         }
-        // 3 空格及以上：config 块内容，忽略。
     }
 
     Ok(sections)
@@ -190,12 +243,33 @@ pub fn index_by_id(sections: &[DumpSection]) -> BTreeMap<String, (String, DumpRo
     map
 }
 
-/// 找出某来源段贡献的全部行 id。
+/// 找出某来源段贡献的**顶层**行 id（profile patch 可按 id 寻址的那些）。
+///
+/// 语义与 v0.9.13 之前完全一致：只返回顶层行。
+/// 需要包含嵌套行的场合用 [`all_rows_of_owner`]。
 pub fn rows_of_owner(sections: &[DumpSection], owner: &str) -> Vec<String> {
+    rows_of_owner_filtered(sections, owner, false)
+}
+
+/// 同 [`rows_of_owner`]，但**含嵌套行**（group 行 `config` 列表内的成员）。
+///
+/// 用途：判定一个插件是否有**可按 id 停用**的行（v0.9.14）。
+/// `dsh-mnemon` 就是典型：唯一顶层行是 group `mnemon-bundle`，其余全在嵌套里。
+pub fn all_rows_of_owner(sections: &[DumpSection], owner: &str) -> Vec<String> {
+    rows_of_owner_filtered(sections, owner, true)
+}
+
+fn rows_of_owner_filtered(sections: &[DumpSection], owner: &str, include_nested: bool) -> Vec<String> {
     sections
         .iter()
         .filter(|section| section.owner == owner)
-        .flat_map(|section| section.rows.iter().map(|row| row.id.clone()))
+        .flat_map(|section| {
+            section
+                .rows
+                .iter()
+                .filter(move |row| include_nested || !row.nested)
+                .map(|row| row.id.clone())
+        })
         .collect()
 }
 
@@ -715,5 +789,114 @@ mod tests {
         assert!(REAL_DUMP.lines().count() > 540);
         assert_eq!(rows[0].server_name().as_deref(), Some("github"));
         assert_eq!(rows[3].server_name().as_deref(), Some("filesystem"));
+    }
+}
+
+#[cfg(test)]
+mod nested_row_tests {
+    use super::*;
+
+    /// v0.9.14：group 行与其嵌套成员都必须被采集，且各自带结构标记。
+    ///
+    /// 样本取自 `dsh-mnemon` 的**真实 patch 输出**（`--dump-config` 实测截取）：
+    /// 唯一顶层行是 `mnemon-bundle`（group + 表达式 disabled），插件真正的行
+    /// `mnemon` 嵌套在其 `config` 列表下。修复前嵌套行完全不可见，导致
+    /// 「全部行由表达式控制」而无法停用。
+    const MNEMON_SAMPLE: &str = "\
+# == dsh-mnemon
+- id: mnemon-bundle
+  name: cordis:group
+  group: true
+  disabled: !!js >-
+    ((entry) => entry.options.disabled?.__jsExpr
+      ? Boolean(entry.evaluate(entry.options.disabled.__jsExpr))
+      : Boolean(entry.options.disabled))
+    ([...loader.entries()].find(entry => entry.options.id === 'mnemon'))
+  config:
+    - id: mnemon
+      name: dsh-mnemon
+      config:
+        routingGuidance: true
+    - id: mnemon-source-runtime
+      name: dsh-mnemon-source-runtime
+    - id: mnemon-source-documents
+      name: dsh-mnemon-source-documents
+";
+
+    #[test]
+    fn test_group_and_nested_rows_are_parsed() {
+        let sections = parse_dump(MNEMON_SAMPLE).expect("真实样本必须可解析");
+        let rows = &sections[0].rows;
+        let by_id: std::collections::BTreeMap<&str, &DumpRow> =
+            rows.iter().map(|row| (row.id.as_str(), row)).collect();
+        // 顶层 group 行
+        let bundle = by_id.get("mnemon-bundle").expect("group 行必须被采集");
+        assert!(!bundle.nested, "group 行是顶层行");
+        assert!(bundle.group, "必须识别 group: true");
+        assert!(bundle.is_expression_controlled(), "该 group 行由 !!js 控制");
+        // 嵌套成员行（修复前完全不可见）
+        for id in ["mnemon", "mnemon-source-runtime", "mnemon-source-documents"] {
+            let row = by_id.get(id).unwrap_or_else(|| panic!("嵌套行 {id} 必须被采集"));
+            assert!(row.nested, "{id} 必须标记为嵌套行");
+            assert!(!row.group, "{id} 不是 group");
+        }
+        // name 归属正确（缩进键值不得串到错误的行上）
+        assert_eq!(by_id["mnemon"].name.as_deref(), Some("dsh-mnemon"));
+        assert_eq!(by_id["mnemon-bundle"].name.as_deref(), Some("cordis:group"));
+        assert!(
+            matches!(by_id["mnemon-bundle"].disabled, Some(DisabledValue::Expression(_))),
+            "该 group 行的 disabled 是 !!js 表达式"
+        );
+    }
+
+    /// 顶层行集合（`rows_of_owner`）**语义不变**：只含顶层行，不因本次改动而扩大。
+    #[test]
+    fn test_rows_of_owner_stays_top_level_only() {
+        let sections = parse_dump(MNEMON_SAMPLE).unwrap();
+        assert_eq!(
+            rows_of_owner(&sections, "dsh-mnemon"),
+            vec!["mnemon-bundle"],
+            "顶层行集合必须保持原语义（避免影响影子恢复等既有逻辑）"
+        );
+        // 新函数才包含嵌套行
+        assert_eq!(
+            all_rows_of_owner(&sections, "dsh-mnemon"),
+            vec![
+                "mnemon-bundle",
+                "mnemon",
+                "mnemon-source-runtime",
+                "mnemon-source-documents"
+            ]
+        );
+    }
+
+    /// 深层缩进的 `config` 内容（非行属性）不得被误当成行属性或新行。
+    #[test]
+    fn test_deep_config_content_is_ignored() {
+        let sample = "\
+# == x
+- id: a
+  name: pkg-a
+  config:
+    nested:
+      - id: fake-row
+        name: should-not-appear
+  disabled: false
+- id: b
+  name: pkg-b
+";
+        let sections = parse_dump(sample).expect("必须可解析");
+        let ids: Vec<&str> = sections[0].rows.iter().map(|r| r.id.as_str()).collect();
+        // `- id: fake-row` 缩进为 6，会被识别为**嵌套行**（这是有意的：渲染器确实
+        // 会列出 config 列表内的 group 成员）；但它不能影响顶层行 a/b 的属性归属
+        let a = sections[0].rows.iter().find(|r| r.id == "a").unwrap();
+        assert_eq!(a.name.as_deref(), Some("pkg-a"), "a 的 name 不得被深层内容污染");
+        assert_eq!(
+            a.effective_enabled(),
+            Some(true),
+            "a 的 disabled 必须在深度回退后仍被正确采集"
+        );
+        assert!(!a.nested && !a.group);
+        assert!(ids.contains(&"b"), "顶层行 b 必须存在");
     }
 }

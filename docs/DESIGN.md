@@ -67,6 +67,7 @@ src-tauri/src/
     │   ├── registry.rs   #     插件注册表（%APPDATA%\plugins.json，缓存）
     │   ├── managed.rs    #     受管区块通用层（marker 家族 + 同文件写锁 + 原子写）
     │   ├── dump.rs       #     dsh --dump-config 行级解析 + MCP 行提取
+    │   ├── reload.rs     #     profile 层 HMR 能力判定 + 装卸生效方式决策（v0.9.13）
     │   └── sync.rs       #     upstream 同步计划生成
     ├── mcp/              #   MCP server 管理（ADR-0006）
     │   ├── mod.rs        #     服务门面 + 写后校验与回滚
@@ -144,7 +145,13 @@ src-tauri/src/
   启动自动启动 dsh / 启动自动打开 Web GUI / 启动自动同步插件。
 
 ### 4.6 管理能力（ADR-0005~0008）
-- **插件**：按包名启停（写 profile 受管区块，dsh 热重载）、装卸（官方通道 + 自动重启）、upstream 同步（git 钉 sha）。
+- **插件**：按包名启停走**两条通道**（v0.9.14，ADR-0005 D3/D3b）——存在可按 id 寻址的行时
+  写 profile 受管区块（`disabled`，dsh 热重载）；全部行不可寻址（`!!js` 表达式 / 嵌套 / `group`）时
+  按官方语义把包名从 `dsh.profile.bundles` 移除（依赖保留，层成员通道）。装卸（官方通道 + 按 HMR 能力决定生效方式）、
+  upstream 同步（git 钉 sha）。**dsh 0.1.7 起**：`@deepseek-ai/dsh-hmr` 同时监听 profile
+  `package.json` 的 bundles 成员变更，故装卸在 HMR 可用时**就地热应用**（不停止、不重启，
+  会话不中断），操作后用 `dsh --dump-config` 摘要校验；HMR 不可用才退回
+  stop → 变更 → start 事务；dsh 未运行则仅落盘（见 `core/plugin/reload.rs`、ADR-0005 D7）。
 - **MCP**：按 `serverName` 增删启停（写机器级受管区块，**不重启** dsh；`config` 不透明保真）。
 - **技能**：列出/启停（改写 frontmatter `disable-model-invocation`）/可恢复删除/从 URL 导入/手动检查更新/外部编辑。
 

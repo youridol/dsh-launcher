@@ -288,7 +288,14 @@ export async function listenSkillChanged(
 export type PluginState = "uninstalled" | "plain" | "enabled" | "disabled";
 
 /** 行状态（对应 Rust RowState） */
-export type RowState = "enabled" | "disabled" | "expression";
+export type RowState =
+  | "enabled"
+  | "disabled"
+  | "expression"
+  /** 嵌套行（在 group 行的 config 列表内，不可按 id 停用；v0.9.14） */
+  | "nested"
+  /** group 行（group: true，不可按 id 停用；v0.9.14） */
+  | "group";
 
 /** 来源分类（对应 Rust Origin） */
 export type PluginOrigin = "upstream" | "in-house" | "unknown";
@@ -347,6 +354,13 @@ export interface PluginList {
 export interface OpResult {
   status: "changed" | "unchanged";
   restarted: boolean;
+  /**
+   * 变更的**生效方式**（对齐 dsh 0.1.7 profile 层 HMR 语义）：
+   * - `hot-apply`：dsh 运行中且已启用官方 HMR → 就地热应用，**未中断会话**；
+   * - `disk-only`：dsh 未运行 → 仅落盘，下次启动生效；
+   * - `restart-required`：HMR 不可用 → 走了 stop → 变更 → start 事务。
+   */
+  reload: "hot-apply" | "disk-only" | "restart-required";
   message: string;
   package: string | null;
 }

@@ -201,6 +201,166 @@ pub fn read_manifest(dir: &Path) -> Result<ProfileManifest, PluginError> {
     })
 }
 
+/// 修改 profile manifest 的 `dsh.profile.bundles` 列表（v0.9.14）。
+///
+/// ## 为何需要它
+///
+/// 官方 `dsh-plugin-manager` 用**层成员**表达插件的启用/停用：
+/// - `remove()` = 把包名从 `dsh.profile.bundles` 移除（依赖保留）——
+///   `operations.ts` 注释原文：*"Turning it off uses `PluginManager.remove()`; …
+///   it stays off … on the next boot."*，并将结果标记为
+///   `application: 'applied'`（由 `dsh-hmr` 监听 `package.json` 热重载，见 `reload.rs`）；
+/// - 启用则重新加入列表。
+///
+/// 当某插件的全部行**不可按 id 寻址**（表达式行 / 嵌套行 / group 行）时，
+/// 启动器必须走这条通道 —— 否则这类插件永远无法停用（旧缺陷）。
+///
+/// ## 写入安全
+///
+/// 与「受管区块」同为**局部原子编辑**：只改 `dsh.profile.bundles` 这一处，
+/// 其余字段（`dependencies` / `patchReload` / 未知字段 / 缩进风格）逐字节保留。
+/// 之所以不用整体重写：manifest 可能含用户手工添加的字段，重写会造成丢失。
+///
+/// 「最后一次出现」的值会被替换：取列表的**首个**匹配项作为插入位（与官方
+/// `[...previous, name]` 的追加语义一致，不移动已有项），移除时删全部匹配。
+pub fn set_bundle_selected(dir: &Path, bundle: &str, selected: bool) -> Result<(), PluginError> {
+    let path = dir.join("package.json");
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| PluginError::internal(format!("读取 {} 失败: {e}", path.display())))?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        PluginError::internal(format!("解析 {} 失败: {e}", path.display()))
+    })?;
+
+    let mut bundles: Vec<String> = value
+        .get("dsh")
+        .and_then(|v| v.get("profile"))
+        .and_then(|v| v.get("bundles"))
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if selected {
+        if !bundles.iter().any(|item| item == bundle) {
+            bundles.push(bundle.to_string());
+        }
+    } else {
+        bundles.retain(|item| item != bundle);
+    }
+
+    // 定位 `"bundles"` 键值对（数组）在原始文本中的字节区间，只替换它。
+    let (start, end) = locate_bundles_array(&raw)?;
+    let rendered = render_bundles_array(&bundles, &raw[start..end]);
+    let mut next = String::with_capacity(raw.len() + rendered.len());
+    next.push_str(&raw[..start]);
+    next.push_str(&rendered);
+    next.push_str(&raw[end..]);
+    crate::core::plugin::managed::write_atomic(&path, &next)
+        .map_err(|e| PluginError::internal(format!("写入 {} 失败: {e}", path.display())))
+}
+
+/// 定位 manifest 中 `"bundles"` 数组的字节区间 `[start, end)`。
+///
+/// 只认「第一个 `"bundles"` 字面量后紧跟的 `[` … 配对 `]`」；找不到即报错
+/// （fail loud：宁可拒绝也不能猜错位置写坏用户 manifest）。
+fn locate_bundles_array(raw: &str) -> Result<(usize, usize), PluginError> {
+    let key = "\"bundles\"";
+    let key_at = raw.find(key).ok_or_else(|| {
+        PluginError::internal("manifest 中未找到 dsh.profile.bundles 字段".to_string())
+    })?;
+    let bytes = raw.as_bytes();
+    let mut index = key_at + key.len();
+    while index < bytes.len() && bytes[index] != b'[' {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return Err(PluginError::internal(
+            "manifest 中 dsh.profile.bundles 不是数组".to_string(),
+        ));
+    }
+    let start = index;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok((start, index + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    Err(PluginError::internal(
+        "manifest 中 dsh.profile.bundles 数组未闭合".to_string(),
+    ))
+}
+
+/// 把 bundles 列表渲染回可替换的 JSON 片段，尽量沿用原有缩进风格。
+///
+/// 空列表统一输出 `[]`（官方 `saveManifest` 也写空数组）。多元素按官方风格
+/// 每个占一行（缩进取自原片段首行前导空白）。
+fn render_bundles_array(bundles: &[String], original: &str) -> String {
+    if bundles.is_empty() {
+        return "[]".to_string();
+    }
+    // 原片段是否多行：取 `[` 之后的首个换行前的空白作为条目缩进
+    let indent = original
+        .split('\n')
+        .nth(1)
+        .map(|line| line.len() - line.trim_start().len())
+        .filter(|width| *width > 0)
+        .map(|width| " ".repeat(width))
+        .unwrap_or_else(|| "    ".to_string());
+    let close_indent = " ".repeat(indent.len().saturating_sub(2));
+    let items: Vec<String> = bundles
+        .iter()
+        .map(|item| format!("{indent}{}", json_string(item)))
+        .collect();
+    // 注意：JSON 数组**不允许**尾随逗号。首版写成 `[\n{items},\n{close}]`，
+    // 移除末项后会生成 `… "dshmarket",\n]` → 解析器报 `trailing comma`
+    //（本文件的 `移除层且保留依赖与其它字段` 单测当场拓到）。
+    format!("[\n{}\n{close_indent}]", items.join(",\n"))
+}
+
+/// JSON 字符串字面量（只转义 JSON 必需字符，避免引入 serde_json 依赖链到此处）。
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// 解析已安装包目录：先 profile `node_modules`，再 dsh 安装目录。
 pub fn resolve_package_dir(package: &str, profile_dir: &Path) -> Option<PathBuf> {
     let mut anchors: Vec<PathBuf> = Vec::new();
@@ -394,5 +554,150 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&ws).unwrap(), "packages: []");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod set_bundle_selected_tests {
+    use super::*;
+
+    fn temp_profile(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-launcher-bundle-sel-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 真实 profile manifest 形态（取自 `~/.dsh/profiles/web/package.json`）。
+    const REAL_MANIFEST: &str = r#"{
+  "name": "dsh-profile-web",
+  "private": true,
+  "dependencies": {
+    "dsh-mnemon": "^0.5.12",
+    "dshmarket": "^1.55.0"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "dshmarket",
+        "dsh-mnemon"
+      ]
+    }
+  }
+}
+"#;
+
+    /// 移除一个层：只改 bundles，其余字段逐字节保留；依赖必须保留。
+    #[test]
+    fn 移除层且保留依赖与其它字段() {
+        let dir = temp_profile("remove");
+        std::fs::write(dir.join("package.json"), REAL_MANIFEST).unwrap();
+
+        set_bundle_selected(&dir, "dsh-mnemon", false).expect("移除层应成功");
+
+        let raw = std::fs::read_to_string(dir.join("package.json")).unwrap();
+        let manifest = read_manifest(&dir).unwrap();
+        assert!(
+            !manifest.bundles.iter().any(|b| b == "dsh-mnemon"),
+            "mnemon 必须已移出 bundles：{:?}",
+            manifest.bundles
+        );
+        assert_eq!(
+            manifest.bundles,
+            vec![
+                "@deepseek-ai/dsh-base".to_string(),
+                "@deepseek-ai/dsh-web-app".to_string(),
+                "dshmarket".to_string()
+            ],
+            "其余层的顺序必须保持"
+        );
+        assert_eq!(
+            manifest.dependencies.get("dsh-mnemon").map(String::as_str),
+            Some("^0.5.12"),
+            "依赖必须保留（官方语义：只移层，不卸依赖）"
+        );
+        assert!(raw.contains("\"private\": true"), "未知/其它字段不得丢失");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&raw).is_ok(),
+            "结果必须是合法 JSON"
+        );
+    }
+
+    /// 幂等：已移除时再次移除不改变任何字节。
+    #[test]
+    fn 移除层幂等() {
+        let dir = temp_profile("idempotent");
+        std::fs::write(dir.join("package.json"), REAL_MANIFEST).unwrap();
+        set_bundle_selected(&dir, "dsh-mnemon", false).unwrap();
+        let once = std::fs::read_to_string(dir.join("package.json")).unwrap();
+        set_bundle_selected(&dir, "dsh-mnemon", false).unwrap();
+        let twice = std::fs::read_to_string(dir.join("package.json")).unwrap();
+        assert_eq!(once, twice, "重复移除必须逐字节一致（幂等）");
+    }
+
+    /// 重新选入层：追加到列表末尾（与官方 `[...previous, name]` 一致）。
+    #[test]
+    fn 重新选入层追加到末尾() {
+        let dir = temp_profile("add");
+        std::fs::write(dir.join("package.json"), REAL_MANIFEST).unwrap();
+        set_bundle_selected(&dir, "dsh-mnemon", false).unwrap();
+        set_bundle_selected(&dir, "dsh-mnemon", true).unwrap();
+        let manifest = read_manifest(&dir).unwrap();
+        assert_eq!(
+            manifest.bundles.last().map(String::as_str),
+            Some("dsh-mnemon"),
+            "重新选入应追加到末尾：{:?}",
+            manifest.bundles
+        );
+        // 再次选入幂等
+        let before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+        set_bundle_selected(&dir, "dsh-mnemon", true).unwrap();
+        assert_eq!(
+            before,
+            std::fs::read_to_string(dir.join("package.json")).unwrap(),
+            "重复选入必须幂等"
+        );
+    }
+
+    /// 空 bundles 渲染为 `[]`（官方 `saveManifest` 同形态），且仍可再解析。
+    #[test]
+    fn 移出全部层后渲染空数组() {
+        let dir = temp_profile("empty");
+        std::fs::write(dir.join("package.json"), REAL_MANIFEST).unwrap();
+        for bundle in [
+            "@deepseek-ai/dsh-base",
+            "@deepseek-ai/dsh-web-app",
+            "dshmarket",
+            "dsh-mnemon",
+        ] {
+            set_bundle_selected(&dir, bundle, false).unwrap();
+        }
+        let raw = std::fs::read_to_string(dir.join("package.json")).unwrap();
+        assert!(raw.contains("\"bundles\": []"), "空列表应渲染为 []：\n{raw}");
+        assert!(read_manifest(&dir).unwrap().bundles.is_empty());
+    }
+
+    /// 结构异常必须 fail loud，不得猜位置写坏用户 manifest。
+    #[test]
+    fn 缺少_bundles_字段时报错且不写盘() {
+        let dir = temp_profile("broken");
+        let broken = r#"{ "name": "x", "dsh": { "profile": { "patchReload": "live" } } }"#;
+        std::fs::write(dir.join("package.json"), broken).unwrap();
+        let err = set_bundle_selected(&dir, "dsh-mnemon", false).unwrap_err();
+        assert!(
+            err.message.contains("bundles"),
+            "错误信息应指明 bundles 问题：{}",
+            err.message
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("package.json")).unwrap(),
+            broken,
+            "失败时不得修改文件（不猜位置）"
+        );
     }
 }
