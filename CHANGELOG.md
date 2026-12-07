@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.9.19] - 2026-12-07
+
+### 变更
+
+- v0.9.18+v0.9.19: MCP/插件/技能对齐 DSH 0.2.3-alpha.4 官方机制（仅代码）
+- MCP：识别 mcp-manager/server 独立行 + manager config.servers 映射 + legacy mcp-client；写声明改 @deepseek-ai/dsh-mcp-manager/server；前置改 dsh-mcp-manager；servers 流式映射解析。
+- MCP 生效方式改用官方 HMR 能力判定（core/plugin/reload.rs::hmr_available_in），弃用 0.2.3 已不存在的 patchReload 字段。
+- 技能：frontmatter 通用 flag 外科手术支持 disable-model-invocation + user-invocable 双调用面；scan 识别 legacy camelCase 键为不可用。
+- 插件：受管覆盖项写 id+name、按 bundle 默认态只记录偏离；版本豁免走官方 dsh plugin version-exemptions/allow-version/revoke-version 薄转发（IPC/CLI/UI）。
+- 前端/CLI/IPC 同步；测试 264 项 + 集成全绿。
+- 本提交仅含代码，不含文档（.md 单独维护）。
+
 > **关于本文件**
 >
 > 本文件是逐版本历史记录，条目内的测试计数、行号、版本号与文件清单都是**当日快照**，不随代码演进回填。
