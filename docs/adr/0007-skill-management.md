@@ -1,5 +1,13 @@
 # ADR-0007 — 技能管理：用户级技能根的启用/停用与目录治理
 
+> **取证订正（2026-12-07）**
+>
+> - **本文引用的大量行号已漂移**。源码定位请用符号名；行号只作历史线索。
+> - **「事实依据」里的 `$DSH_SRC` 路径在本机不存在**（实测 `False`），且原文记的上游版本 `0.1.5-rc.1` 已过期。本机 dsh 现为 `0.2.3-alpha.4`（npm 通道）。核对上游行为请重新检出。
+> - 技能启用状态实测为**四态**：`enabled` / `disabled` / `conflict` / `unreadable`（Rust `SkillState` 与 TS `SkillState` 一致）。原文若只列三态，以四态为准。
+> - 删除可恢复路径实测为 `<root>/.trash/<name>-<ts>/`（`core/skill/scan.rs::TRASH_DIR`、`core/skill/manage.rs`）。
+> - 共享模块（`core/skill/sharing.rs`）的前端入口已退役，只剩 CLI 路径（`skill status|apply|migrate|repair-links`）。
+
 - **状态**：Accepted（2026-09-11 实施完成：`core/skill/{mod,frontmatter,scan,manage}.rs`、`commands/skill.rs`、`lib.rs`、`src/lib/tauri.ts`、`SkillsPanel`）
 - **日期**：2026-09-11
 - **范围**：`dsh-launcher` 新增技能管理（列出 / 启停 / 可恢复删除 / 定位 / 编辑器打开）；**不修改 `deepseek-harness` 任何代码**。

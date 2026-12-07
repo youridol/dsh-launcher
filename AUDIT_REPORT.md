@@ -1,5 +1,30 @@
 # dsh-launcher 全链路代码审计报告（严格模式）
 
+> **状态：历史快照（2026-09，基线 v0.4.12）。仅作归档证据，不作当前事实判据。**
+>
+> 本报告的行号、模块清单、命令数与测试计数均为当日快照。以下条目已失效，勿照此判断现状：
+>
+> | 报告断言 | 现状（2026-12-07 取证） |
+> |---|---|
+> | §摘要「IPC 面 24 命令 + 4 事件」 | 现为 49 个 Tauri 命令、7 个事件 |
+> | §0「`cargo test --lib` 27/27」 | 现为 249 项 |
+> | §0 注「CI 只跑 4 个集成测试」 | 现为 13 个（`ci.yml`） |
+> | §2.1「npm registry 镜像完全不生效」 | 已修复：`core/config.rs::current_npm_registry` 接入 npm view / npm install / pnpm install |
+> | §2.2「端口误杀无身份校验」 | 已修复：`core/process.rs::cmdline_looks_like_dsh` |
+> | §2.3「工具链 `mismatch` 永不产生」「tag 排序非 semver」 | 已修复：`parse_first_mmp` + 三个 `*_meets_requirement`；tag 排序改数值段比较 |
+> | §2.4「PAT 明文落盘 / 明文回传 IPC」 | 已修复：DPAPI 加密、`get_config` 只回 `github_token_set`、git 认证走 `GIT_CONFIG_*` 环境变量 |
+> | §2.5「token 未打码」 | **有意保留明文**（ADR-0009 D5 产品决策）；导出提供打码版 `LogPanel.tsx::redactWebTokens` |
+> | §2.11「后端无 5 秒 reconcile」 | 已修复：`core/process.rs` 5 秒对账线程 |
+> | §3 S1「CSP 为 null」 | 已修复：`tauri.conf.json` 已配最小 CSP + `devCsp` |
+> | §4.1 M1「`reclampWidth` 无调用方」 | 已修复：`AppShell.tsx` 已接线 |
+> | §5.1 T1「CI 缺 `--all-targets`」 | 已修复：`ci.yml` 用 `cargo check --all-targets` |
+> | §5.1 T2「`vite.config.ts` 无类型检查」 | 已修复：`@types/node` 已加，CI 跑 `tsc -p tsconfig.node.json` |
+> | §5.4 T18「`verify-layout.py` 全面失效」 | 已修复：现 33/33 通过 |
+> | §5.4 T17「产物命名下划线/连字符不一致」 | 现统一 `_x64_portable.zip` |
+> | 全部行号引用 | 已漂移，源码定位请用符号名 |
+>
+> 当前事实以 `AGENTS.md`、`CONTEXT.md`、`docs/DESIGN.md` 与代码/运行结果为准。§7「修复与优化执行记录」是当时的施工记录，其中「待版本号递增后成为 v0.4.13」等表述已过时。
+
 - 审计目标：`Y:\dsh-launcher`（Tauri 2 + React 19 + TS + Vite + shadcn/ui 的 Windows 桌面启动器）
 - 审计基线：HEAD `1b96ca9`（v0.4.12），工作区干净（无未提交改动）
 - 审计日期：2026-09（快照时间）

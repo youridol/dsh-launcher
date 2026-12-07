@@ -83,9 +83,10 @@ pub fn setup_tray(app: &AppHandle, process: Arc<ProcessManager>, logger: Arc<Log
         .menu(&menu)
         // 左键单击不弹菜单（改为唤起主窗口，见 on_tray_icon_event）；菜单右键弹出
         .show_menu_on_left_click(false);
-    // 托盘图标：编译期嵌入 32x32 PNG（Windows 托盘标准尺寸），避免运行时路径丢失
+    // 托盘图标：编译期嵌入 tray.png（32x32，方块占满画布，见 scripts/generate-tray-icon.py），
+    // 避免运行时路径丢失；托盘槽位由系统固定，只能靠提高图形占比放大视觉尺寸
     {
-        const TRAY_ICON: &[u8] = include_bytes!("../../icons/32x32.png");
+        const TRAY_ICON: &[u8] = include_bytes!("../../icons/tray.png");
         if let Ok(img) = tauri::image::Image::from_bytes(TRAY_ICON) {
             tray_builder = tray_builder.icon(img);
         }

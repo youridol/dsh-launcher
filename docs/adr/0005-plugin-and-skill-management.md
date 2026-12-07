@@ -1,5 +1,14 @@
 # ADR-0005 — 插件与技能管理：profile bundle 生命周期 + 共享技能资源
 
+> **取证订正（2026-12-07）**
+>
+> - **本文引用的大量行号已漂移**（`core/plugin/mod.rs` 现 2428 行、`dump.rs` 846 行等）。源码定位请用符号名；行号只作历史线索。
+> - **「事实依据」里的 `$DSH_SRC` 路径在本机不存在**（`%LOCALAPPDATA%\dsh-launcher\github-dsh\deepseek-harness` 实测 `False`）。该路径只在走过 GitHub 通道安装后才有；本机 dsh 由 npm 通道安装（`npm prefix -g` = Node 安装目录）。引用上游源码时请重新检出再核对。
+> - **D7（装卸必须重启）已被 v0.9.13 修订**，见文末 D7 修订行与 ADR-0009。现行规则：HMR 可用 → `HotApply`（不停止不重启）；HMR 不可用 → `RestartTransaction`；dsh 未运行 → `DiskOnly`。
+> - **D3b（两条启停通道）是 v0.9.14 追加**，不是原始决策的一部分。
+> - **D8「技能/指令共享」已退役**（ADR-0006 D17 改锚 `agentsHome`、ADR-0007 移除前端入口）。`core/skill/sharing.rs` 仅保留给 CLI 的 `skill status|apply|migrate|repair-links`。
+> - 插件状态枚举现为 `uninstalled` / `plain` / `enabled` / `disabled`；行状态另含 `nested` / `group`（v0.9.14）。
+
 - **状态**：Accepted（2026-09-10 实施完成：`core/dshhome.rs`、`core/profile.rs`、`core/plugin/*`、`core/skill.rs`、`cli.rs`、`commands/plugin.rs`、`commands/skill.rs`、`PluginsPanel`、`SkillsPanel`、底部三按钮入口）
 - **日期**：2026-09-10
 - **范围**：`dsh-launcher` 新增插件管理、技能资源统一、底部入口按钮；**不修改 `deepseek-harness` 任何代码**。

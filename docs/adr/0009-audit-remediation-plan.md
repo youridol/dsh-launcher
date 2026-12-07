@@ -1,5 +1,16 @@
 # ADR-0009 — 全链路审计发现修复计划（v0.9.0 基线）
 
+> **取证订正（2026-12-07）**
+>
+> - **本文引用的大量行号已漂移**（原文 94 处行号引用）。源码定位请用符号名；行号只作历史线索。
+> - **D5（token 口径 = 不打码）仍是现行决策**：日志正文与前端流保留明文，`redact_web_token()` 已作为死代码删除。但**导出提供打码版**（`LogPanel.tsx::redactWebTokens`），供外发/上报 —— 这是 D5 的配套实现，不改变落盘口径。
+> - **D6（CSP）已落地并验证**：`tauri.conf.json` 的 `csp` 与 `devCsp` 均已配置，`scripts/verify-csp.py` 8/8 通过（2026-12-07 实测）。
+> - **D11–D13（测试体系）的计数已变**：`cargo test --lib` 现 249 项；离线集成 16 个文件 81 项，其中 13 个在 `ci.yml`。`startup_inactive_entries_test`、`hmr_reload_test`、`plugin_unaddressable_disable_test` 三个锁近期行为的测试**仍未接入任何流水线**，属待办缺口。
+> - **D17（action pin 到 SHA）已是现行状态**：`ci.yml` / `nightly.yml` / `release.yml` 的 checkout、setup-node、rust-toolchain、rust-cache、upload-artifact 均用 commit SHA。
+> - **D20（clamp 语义）结论仍成立**：保留「`effectiveMax = Math.max(minWidth, maxWidth)`」原语义，穷举未发现可达溢出。
+> - **ENG-05（不签名）是最终产品决策**，不是待办。
+> - 状态栏的「Phase 1–4 待实施」已过时：Phase 0/1/2 均有实施记录，本文按历史施工文档保留。
+
 - **状态**：Accepted（2026-09-12 Phase 0 已实施并验证；Phase 1–4 待实施）
 - **日期**：2026-09-12
 - **修订记录**：

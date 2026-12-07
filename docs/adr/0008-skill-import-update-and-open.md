@@ -1,5 +1,12 @@
 # ADR-0008 — 技能导入、手动检查更新与外部打开
 
+> **取证订正（2026-12-07）**
+>
+> - **「事实依据」里的 `$DSH_SRC` 路径在本机不存在**（实测 `False`），原文记的上游版本 `0.1.5-rc.1` 已过期。
+> - 本文引用的少量行号已漂移，源码定位请用符号名。
+> - 导入 / 检查更新 / 来源注册表 / 外部打开**只有 GUI 入口**（Tauri 命令 `skill_import_url`、`skill_import_batch`、`skill_check_updates`、`skill_apply_update`、`skill_sources`、`skill_forget_source`、`skill_open`），CLI 里没有对应子命令。
+> - 外部打开目标实测为闭集三项：`agents-md` / `context-md` / `skills-root`；文件不存在时按模板创建（`core/skill/editor.rs::template`）。
+
 - **状态**：Accepted（2026-09-11 实施完成：`core/skill/{import,source,update,editor}.rs`、`commands/skill.rs`、`commands/config.rs`、`core/config.rs`、`core/logging.rs`、`core/github.rs`、`SkillsPanel`）
 - **日期**：2026-09-11
 - **范围**：`dsh-launcher` 新增技能从 URL 导入、手动检查更新、来源注册表、`AGENTS.md`/`CONTEXT.md` 编辑入口、可配置外部编辑器；**不修改 `deepseek-harness` 任何代码**。

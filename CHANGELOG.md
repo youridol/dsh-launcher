@@ -1,11 +1,101 @@
 # Changelog
 
+> **关于本文件**
+>
+> 本文件是逐版本历史记录，条目内的测试计数、行号、版本号与文件清单都是**当日快照**，不随代码演进回填。
+> 判断当前状态请看 `AGENTS.md`（验证基线）、`CONTEXT.md`（词表）、`docs/DESIGN.md`（结构与门禁），并以代码与运行结果为准。
+>
+> 格式沿革：`≤0.3.19` 的标题带 `v` 前缀（`## [v0.3.19]`），`≥0.3.23` 不带（`## [0.3.23]`）。这是历史事实，未回改。
+
+## [0.9.17] - 2026-12-07
+
+### 变更（托盘图标放大并保持清晰）
+
+- 新增 `scripts/generate-tray-icon.py`：从 512 母版 `ico.png` 裁出圆角方块本体（剔除外侧淡阴影），
+  以 LANCZOS 缩到 30px、留 1px 边距写入 `src-tauri/icons/tray.png`。方块占画布从 78% 提到 94%，
+  托盘视觉放大约两号；托盘槽位由系统固定，只能靠提高图形占比放大。
+- `core/tray.rs` 托盘图标改嵌入 `icons/tray.png`（原 `32x32.png` 为整幅等比缩放，四周留白多、显小）。
+- `tests/tray_icon_test.rs` 改测 `tray.png`，新增反向哨兵 `test_tray_icon_fills_canvas`：
+  图形横向占比须 ≥90%，防止有人把生成脚本改回整幅缩放导致图标又变小。
+- bundle 图标（`32x32.png` / `128x128.png` / `128x128@2x.png` / `icon.png` / `icon.ico`）构图不变。
+
 ## [0.9.16] - 2026-12-07
 
 ### 变更
 
 - v0.9.16: 监听 IP 全链路适配与 GitHub 通道启动优先级修复
 
+## [0.9.15] - 2026-12-07
+
+### 新增（dsh 监听 IP 可配置）
+
+- `AppConfig` 新增 `host` 字段：空值自动检测默认路由所在网卡的具体 IPv4（`core::port::detect_primary_ip`，缓存），
+  也可在状态卡「监听 IP」输入框显式指定本机 IPv4/IPv6。默认配置在本机解析为 `192.168.3.238`，端口 `3080`。
+- 启动链路统一携带 `--host`：npm 通道 `dsh web --host <ip> --port <p> --no-open`；GitHub 通道
+  `node --import tsx/esm apps/cli/src/bin.ts web --host <ip> --port <p> --no-open`。
+- `core::port` 增加地址校验、本机归属校验（bind 探测）、通配/组播拒绝与 `check_bind` 预检；
+  端口探活、监听检测、dsh URL 捕获全部改为按 `host:port` 执行，不再写死 `127.0.0.1`。
+- 内嵌 Web GUI 与 `probe_web_ready` 的地址白名单改为「回环 + 当前配置监听地址」；
+  修改监听 IP 后仍可内嵌打开，其他外网地址继续拒绝。
+- 状态卡新增「监听 IP」输入框（运行中禁用），Web GUI 徽标显示 `IP:端口`；启动/重启先原子保存端点再执行。
+- `set_port` 升级为 `set_endpoint(host, port)`：地址与端口一次写入，避免半更新；`ConfigView` / TS `AppConfig` 同步增加 `host`。
+
+### 修复（upstream 插件同步会把预发布 profile 降级）
+
+- 现象：自动同步把 `@deepseek-ai/dsh-base` 等依赖从 `0.2.3-alpha.4` 尝试降到 registry `latest` 的
+  `0.0.1-rc.1`/`0.2.1-alpha.x`，导致 profile 包与当前 dsh 不兼容、启动报 `entries did not activate`。
+- 根因：`core/plugin/sync.rs::plan_for` 把「registry 版本与本地不同」一律视为可同步，未判断方向。
+- 修复：只允许**升级**（semver 严格高于本地才 actionable），registry 版本不高于本地时跳过并记录「防降级」；
+  增纯函数 `version_is_newer` 与回归测试。
+- 同时加严 `github_installed()`：必须同时存在 `package.json`、`apps/cli/src/bin.ts` 与 `node_modules/`，
+  防止 clone 中途被误判为「GitHub 通道已安装」。
+
+### 验证
+
+- `cargo check --all-targets` 零警告；`cargo test --lib` 253 项通过；全部离线集成测试通过；
+  两个 `tsc` 检查、`npm run build`、`npm run tauri build` 成功（安装包 `dsh-launcher_0.9.15_x64-setup.exe`）。
+- 状态卡视觉验证：监听 IP `192.168.3.238`、端口 `3080`、Web GUI `192.168.3.238:3080`，运行中状态可收养现有实例。
+- GitHub 通道本机构建 `dsh-v0.2.3-alpha.4`：`pnpm install` / `pnpm build` 成功，产物可用
+  `node --import tsx/esm apps/cli/src/bin.ts web --host 127.0.0.1 --port 3081 --no-open` 启动并输出带 token URL。
+- 本机 3080 实例迁移完成：旧 `dsh-manager`/npm 实例已停止，当前监听 PID 3352 的父进程为
+  `dsh-launcher.exe`，命令行 `apps/cli/src/bin.ts web --host 192.168.3.238 --port 3080 --no-open`，
+  HTTP 303，GitHub 通道版本 `0.2.3-alpha.4`。详细记录见 `docs/MIGRATION-2026-12-07.md`。
+- 文档：新增 `docs/LESSONS-2026-12-07.md`，汇总全部轮次的设计决策、踩坑根因、纠正动作与防复发规则；
+  README 文档索引同步增加迁移记录与经验总结。
+
+## [未发布] - 2026-12-07
+
+### 文档（全链路蒸馏与纠偏，无代码变更、版本号不变）
+
+- **取证基线**：`0.9.14` 六落点一致；`cargo check --all-targets` 零警告；两个 `tsc` 检查退出码 0；
+  `npm run build` 成功；`cargo test --lib` 249 项；16 个离线集成测试 81 项；
+  布局回归 33/33；CSP 回归 8/8；`npm audit --omit=dev` 0 条（全量 19 条全在 devDependencies）。
+- **`AGENTS.md`**：新增「零、取证纪律」（源码定位给符号名不给行号、数字断言带取证时间点、取信顺序）。
+  订正过期事实：`npx tsc` 缺 `dev` 依赖时会装到废弃同名包；停止优雅窗口 1 秒 → **10 秒**（`GRACEFUL_STOP_SECS`）；
+  事件数 4 → **7**；Tauri 命令 48 → **49**；测试基线重取；补入「3 个关键集成测试未接线」这一缺口；
+  补入日志导出打码版（`redactWebTokens`）与 `npm audit` 口径。删去自相矛盾的「全 PWA 级断言」表述。
+- **`CONTEXT.md`**：重写为纯词表。订正：设置开关 6 → **7** 项；工具链「全部全局、无用户级目录」→
+  按工具分表（Node 用户级 + HKCU PATH / Git 系统级 / Python currentUser）；停止等待 1 秒 → 10 秒；
+  补技能四态 `enabled|disabled|conflict|unreadable`、`.trash/` 回收路径、行可寻址性与两条启停通道、
+  影子恢复唯一入口、日志 token 明文口径与导出打码。
+- **`docs/DESIGN.md`**：全表重写，去掉全部行号锚点；门禁表改为带**实测结果与时间点**；
+  补 `capabilities/dsh-web-gui.json` 的隔离说明、布局常量、`skills.json` 仅 CLI 使用的边界。
+- **`README.md`**：订正命令数 48 → 49、事件 4 → 7 类、停止等待 1 秒 → 10 秒、Rust 徽章 `1.80+` → `edition 2021`；
+  「日志导出含 token 打码版」改为如实描述（原始版 + 打码版两个按钮）；
+  补「插件为什么有些能直接关、有些要点两次」（两条通道）；CLI 用法补 `--check/--package`、`mcp add` 全参数、
+  并注明技能导入/检查更新/外部打开**只有 GUI 入口**；CI 测试数 12 → 13，并标注 3 个未接线测试。
+- **`docs/adr/0001`~`0009`**：每篇顶部加「取证订正」段，逐条列出已失效断言与现状。
+  重点：`$DSH_SRC` 路径在本机不存在（只有走过 GitHub 通道才有）；`0.1.1-rc.2` 等版本事实已过期；
+  ADR-0003「工具链无用户级目录」不成立；ADR-0004「十进一」规则脚本并未执行（只有整数 patch+1）；
+  ADR-0005 D7 已被 v0.9.13 修订、D3b 为 v0.9.14 追加、D8 已退役。
+- **历史审计报告**（`AUDIT_REPORT.md`、`AUDIT_REPORT_TASKBAR_ICON.md`、`FIX_PLAN_ICON.md`、`docs/AUDIT_REPORT_STRICT.md`）：
+  顶部加「历史快照」横幅 + 失效条目对照表，避免被当成当前事实。
+- **发行构建（2026-12-07 本机执行）**：`npm run tauri build` 成功，产物
+  `src-tauri/target/release/bundle/nsis/dsh-launcher_0.9.14_x64-setup.exe`（3.34 MB）与
+  `src-tauri/target/release/dsh-launcher.exe`（14.31 MB，已内嵌前端，`tauri-codegen-assets` 存在）。
+  便携包由 release exe 压缩得到 `dsh-launcher_0.9.14_x64_portable.zip`；`SHA256SUMS.txt` 已按本次产物重算。
+  发行 exe 冒烟：`--version` 输出 `dsh-launcher 0.9.14`，GUI 正常渲染版本面板 / 工具链 / 日志流。
+  自检路径订正：`tauri-codegen-assets` 实际位于 `target/release/build/dsh-launcher/<hash>/out/`（非 `dsh-launcher-*`）。
 ## [0.9.14] - 2026-09-22
 
 ### 修复（停用 dsh-mnemon 报 `[2] …全部行由 !!js 表达式控制 disabled，启动器拒绝覆盖`）
@@ -2229,5 +2319,3 @@
 - `CONTEXT.md`：术语表（dsh、DSH_HOME、运行目录、安装通道、工具链）
 - `docs/DESIGN.md`：设计总览（架构、模块划分、核心流程）
 - `docs/adr/`：ADR-0001~0004（双通道模型、生命周期、单版本模型、版本号策略）
-
-
