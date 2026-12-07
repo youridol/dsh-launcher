@@ -1,20 +1,17 @@
-//! MCP 前置探测：`@deepseek-ai/dsh-mcp-client` 的**可解析性**（只读，不经 dsh）
+//! MCP 前置探测：`@deepseek-ai/dsh-mcp-manager` 的**可解析性**（只读，不经 dsh）
 //!
-//! 官方事实与本机实测（ADR-0006 §Context 1「前置」）：
-//! - 该包**不是** profile 的 `dependencies` 成员，也**不在** `dsh.profile.bundles` 中；
-//!   它由 dsh 安装通过符号链接提供：
-//!   `$DSH_HOME/profiles/node_modules/@deepseek-ai/dsh-mcp-client`
-//!   → `$DSH_SRC/apps/cli/node_modules/@deepseek-ai/dsh-mcp-client`；
-//! - `dsh plugin --profile web why @deepseek-ai/dsh-mcp-client` 输出为空、退出码 0
-//!   （本机实测）→ **官方 `why` 通道不能作为前置判定信号**，故本模块只做文件系统
-//!   解析探测（沿用 ADR-0005 `probe_dsh_command` 的只读探测先例）。
+//! 官方事实与本机实测（ADR-0006）：
+//! - 0.2.3-alpha.4 起 MCP 由 `@deepseek-ai/dsh-mcp-manager` 统一管理；该包由
+//!   `dsh-web-app` 依赖链提供，落在 `$DSH_HOME/profiles/node_modules/@deepseek-ai/dsh-mcp-manager`
+//!   或 profile 局部 `node_modules`；
+//! - 判定只做**文件系统解析探测**（沿用 ADR-0005 `probe_dsh_command` 的只读探测先例）。
 //!
 //! 探测结果只用于只读展示：不阻塞 `list`，只在 `add` 时以 `CapabilityMissing`(6) 拒绝。
 
 use crate::core::dshhome;
 
-/// 前置包名
-pub const REQUIRED_PACKAGE: &str = "@deepseek-ai/dsh-mcp-client";
+/// 前置包名（0.2.3-alpha.4：MCP 由 `@deepseek-ai/dsh-mcp-manager` 统一管理）
+pub const REQUIRED_PACKAGE: &str = "@deepseek-ai/dsh-mcp-manager";
 
 /// 前置探测结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,8 +94,8 @@ mod tests {
         let candidates = resolve_candidates("web");
         assert_eq!(candidates.len(), 2);
         // ① profiles/node_modules（dsh 安装写入）优先于 ② profile 局部
-        assert!(candidates[0].ends_with("profiles\\node_modules\\@deepseek-ai\\dsh-mcp-client")
-            || candidates[0].ends_with("profiles/node_modules/@deepseek-ai/dsh-mcp-client"));
+        assert!(candidates[0].ends_with("profiles\\node_modules\\@deepseek-ai\\dsh-mcp-manager")
+            || candidates[0].ends_with("profiles/node_modules/@deepseek-ai/dsh-mcp-manager"));
         assert!(candidates[1].to_string_lossy().contains("web"));
     }
 
@@ -149,12 +146,12 @@ mod tests {
         assert!(!PrereqView::from_state(&state).installed);
         assert_eq!(PrereqView::from_state(&state).package, REQUIRED_PACKAGE);
 
-        // 造出 `profiles/node_modules/@deepseek-ai/dsh-mcp-client/package.json` → installed
+        // 造出 `profiles/node_modules/@deepseek-ai/dsh-mcp-manager/package.json` → installed
         let pkg = root
             .join("profiles")
             .join("node_modules")
             .join("@deepseek-ai")
-            .join("dsh-mcp-client");
+            .join("dsh-mcp-manager");
         std::fs::create_dir_all(&pkg).unwrap();
         std::fs::write(pkg.join("package.json"), "{\"name\":\"x\"}").unwrap();
         assert_eq!(probe("no-such-profile"), PrereqState::Installed);

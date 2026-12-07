@@ -288,6 +288,21 @@ fn rows_of_owner_filtered(sections: &[DumpSection], owner: &str, include_nested:
 
 /// 官方 MCP 客户端插件包名（`config-catalog.md:1510`）
 pub const MCP_CLIENT_PACKAGE: &str = "@deepseek-ai/dsh-mcp-client";
+/// 官方 MCP 管理器插件包名（0.2.3-alpha.4：`@deepseek-ai/dsh-mcp-manager`）
+pub const MCP_MANAGER_PACKAGE: &str = "@deepseek-ai/dsh-mcp-manager";
+/// 官方"单 server 行"包名（0.2.3-alpha.4：`@deepseek-ai/dsh-mcp-manager/server`）
+pub const MCP_SERVER_ROW_PACKAGE: &str = "@deepseek-ai/dsh-mcp-manager/server";
+
+/// MCP 行的来源类型（0.2.3-alpha.4 三种合法形态）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpRowKind {
+    /// `@deepseek-ai/dsh-mcp-manager/server` 独立行（启动器/用户声明的主形态）
+    ManagerServer,
+    /// `@deepseek-ai/dsh-mcp-manager` 行的 `config.servers` 映射内一条（Settings 拥有，只读）
+    ServersMap,
+    /// 旧式 `@deepseek-ai/dsh-mcp-client` 独立行（兼容保留）
+    LegacyClient,
+}
 
 /// 合成树中的一行 MCP server
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,6 +315,8 @@ pub struct McpRow {
     pub disabled: Option<DisabledValue>,
     /// `config` 子树原始文本（已归一化到首层 2 空格缩进；不含 `config:` 键行）
     pub config_raw: String,
+    /// 来源类型（0.2.3-alpha.4 三形态之一）
+    pub kind: McpRowKind,
 }
 
 impl McpRow {
@@ -416,9 +433,23 @@ fn args_render(config_raw: &str) -> Option<Vec<String>> {
 /// 段标签相同、但 `- insert:` 内声明与顶层裸 `- id:` 都可能出现 —— 后者在 patch
 /// 层不产生行，但 bundle 层是合法的行清单，故一视同仁地提取。
 pub fn mcp_rows(text: &str) -> Vec<McpRow> {
-    let mut rows: Vec<McpRow> = Vec::new();
-    // 与 rows 索引对齐：该行是否已确认为官方 MCP 插件行
-    let mut is_mcp: Vec<bool> = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Class {
+        Server,
+        LegacyClient,
+        Manager,
+        Other,
+    }
+
+    struct RawRow {
+        row_id: String,
+        section_owner: String,
+        disabled: Option<DisabledValue>,
+        config_raw: String,
+        class: Class,
+    }
+
+    let mut raw_rows: Vec<RawRow> = Vec::new();
     let mut section_owner = String::new();
     let mut current: Option<usize> = None;
 
@@ -446,14 +477,14 @@ pub fn mcp_rows(text: &str) -> Vec<McpRow> {
         // 顶层行（列 0）：`- id: <rowId>`
         if !line.starts_with(' ') {
             if let Some(rest) = line.strip_prefix("- id: ") {
-                rows.push(McpRow {
+                raw_rows.push(RawRow {
                     row_id: unquote(rest).to_string(),
                     section_owner: section_owner.clone(),
                     disabled: None,
                     config_raw: String::new(),
+                    class: Class::Other,
                 });
-                is_mcp.push(false);
-                current = Some(rows.len() - 1);
+                current = Some(raw_rows.len() - 1);
             }
             index += 1;
             continue;
@@ -465,18 +496,21 @@ pub fn mcp_rows(text: &str) -> Vec<McpRow> {
                 match key.trim() {
                     "name" if current.is_some() => {
                         let row = current.unwrap();
-                        if unquote(value.trim()) == MCP_CLIENT_PACKAGE {
-                            is_mcp[row] = true;
-                        }
+                        raw_rows[row].class = match unquote(value.trim()) {
+                            MCP_SERVER_ROW_PACKAGE => Class::Server,
+                            MCP_CLIENT_PACKAGE => Class::LegacyClient,
+                            MCP_MANAGER_PACKAGE => Class::Manager,
+                            _ => Class::Other,
+                        };
                     }
                     "disabled" if current.is_some() => {
                         let row = current.unwrap();
-                        rows[row].disabled = Some(parse_disabled(value.trim()));
+                        raw_rows[row].disabled = Some(parse_disabled(value.trim()));
                     }
                     "config" if current.is_some() => {
                         let row = current.unwrap();
                         let (raw, next) = take_config_subtree(&lines, index);
-                        rows[row].config_raw =
+                        raw_rows[row].config_raw =
                             crate::core::mcp::block::normalize_config_raw(&raw);
                         index = next;
                         continue;
@@ -490,9 +524,36 @@ pub fn mcp_rows(text: &str) -> Vec<McpRow> {
         index += 1;
     }
 
-    // 只保留「已确认是官方 MCP 插件」的行，并同步过滤标记
-    let mut keep = is_mcp.iter().copied();
-    rows.retain(|_| keep.next().unwrap_or(false));
+    // 组装：独立行直接产出；manager 行的 `config.servers` 映射展开为只读虚拟 server
+    let mut rows: Vec<McpRow> = Vec::new();
+    for raw in raw_rows {
+        let kind = match raw.class {
+            Class::Server => Some(McpRowKind::ManagerServer),
+            Class::LegacyClient => Some(McpRowKind::LegacyClient),
+            Class::Manager => None,
+            Class::Other => continue,
+        };
+        match kind {
+            Some(kind) => rows.push(McpRow {
+                row_id: raw.row_id,
+                section_owner: raw.section_owner,
+                disabled: raw.disabled,
+                config_raw: raw.config_raw,
+                kind,
+            }),
+            None => {
+                for entry in crate::core::mcp::block::parse_servers_map(&raw.config_raw) {
+                    rows.push(McpRow {
+                        row_id: format!("{}/{}", raw.row_id, entry.server_name),
+                        section_owner: raw.section_owner.clone(),
+                        disabled: entry.disabled.map(DisabledValue::Bool),
+                        config_raw: entry.config_raw,
+                        kind: McpRowKind::ServersMap,
+                    });
+                }
+            }
+        }
+    }
     rows
 }
 
@@ -898,5 +959,112 @@ mod nested_row_tests {
         );
         assert!(!a.nested && !a.group);
         assert!(ids.contains(&"b"), "顶层行 b 必须存在");
+    }
+}
+
+
+#[cfg(test)]
+mod mcp_kind_tests {
+    use super::*;
+
+    /// 0.2.3-alpha.4 三种 MCP 来源共存（manager servers 映射 + server 独立行 + legacy client）
+    const SAMPLE: &str = concat!(
+        "# == @deepseek-ai/dsh-web-app\n",
+        "- id: mcp-manager\n",
+        "  name: '@deepseek-ai/dsh-mcp-manager'\n",
+        "  config:\n",
+        "    servers:\n",
+        "      internal:\n",
+        "        transport: streamable-http\n",
+        "        url: https://x/mcp\n",
+        "        enabled: false\n",
+        "      second:\n",
+        "        transport: stdio\n",
+        "        command: npx\n",
+        "# == C:\\Users\\Administrator\\.dsh\\profiles\\web\\cordis.patch.yml\n",
+        "- id: mcp-hub-playwright\n",
+        "  name: '@deepseek-ai/dsh-mcp-manager/server'\n",
+        "  config:\n",
+        "    transport: stdio\n",
+        "    serverName: playwright\n",
+        "    command: npx\n",
+        "# == C:\\Users\\Administrator\\.dsh\\cordis.patch.yml\n",
+        "- id: rea-mcp\n",
+        "  name: '@deepseek-ai/dsh-mcp-client'\n",
+        "  config:\n",
+        "    serverName: rea\n",
+        "    transport: stdio\n",
+        "    command: node\n",
+    );
+
+    #[test]
+    fn three_kinds_and_servers_map() {
+        let rows = mcp_rows(SAMPLE);
+        // manager 行本身不作为 server；其 servers 映射展开为两条 ServersMap
+        let map: Vec<&McpRow> = rows.iter().filter(|r| r.kind == McpRowKind::ServersMap).collect();
+        assert_eq!(map.len(), 2, "servers 映射应展开为 2 条：{rows:?}");
+        let internal = map
+            .iter()
+            .find(|r| r.server_name().as_deref() == Some("internal"))
+            .expect("应解析出 internal");
+        // enabled:false → disabled = Some(Bool(true))
+        assert_eq!(internal.disabled, Some(DisabledValue::Bool(true)));
+        // 独立 server 行
+        let playwright = rows
+            .iter()
+            .find(|r| r.kind == McpRowKind::ManagerServer)
+            .expect("应识别 mcp-manager/server 行");
+        assert_eq!(playwright.server_name().as_deref(), Some("playwright"));
+        // legacy client 行
+        let rea = rows
+            .iter()
+            .find(|r| r.kind == McpRowKind::LegacyClient)
+            .expect("应识别 legacy mcp-client 行");
+        assert_eq!(rea.server_name().as_deref(), Some("rea"));
+        // 总数：2 map + 1 server + 1 legacy
+        assert_eq!(rows.len(), 4);
+        // manager 行自身（row_id == mcp-manager）不得作为 server 出现
+        assert!(!rows.iter().any(|r| r.row_id == "mcp-manager"));
+    }
+
+    #[test]
+    fn servers_map_flow_or_empty_yields_none() {
+        assert!(crate::core::mcp::block::parse_servers_map("  servers: {}\n").is_empty());
+        assert!(crate::core::mcp::block::parse_servers_map("  servers:\n").is_empty());
+        assert!(crate::core::mcp::block::parse_servers_map("  other: 1\n").is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod mcp_real_fixture {
+    use super::*;
+
+    /// 脱敏真实快照（0.2.3-alpha.4 三形态共存）
+    const REAL: &str = include_str!("../../../tests/fixtures/mcp-manager-model.sanitized.txt");
+
+    #[test]
+    fn real_fixture_parses_three_kinds() {
+        let rows = mcp_rows(REAL);
+        let servers: Vec<&McpRow> = rows
+            .iter()
+            .filter(|r| r.kind == McpRowKind::ManagerServer)
+            .collect();
+        assert_eq!(servers.len(), 3, "应有 3 条 manager/server 行");
+        let names: Vec<String> = servers.iter().filter_map(|r| r.server_name()).collect();
+        for expected in ["chrome-devtools", "playwright", "github"] {
+            assert!(names.iter().any(|n| n == expected), "缺少 {expected}: {names:?}");
+        }
+        let legacy: Vec<&McpRow> = rows
+            .iter()
+            .filter(|r| r.kind == McpRowKind::LegacyClient)
+            .collect();
+        assert_eq!(legacy.len(), 1, "应有 1 条 legacy client 行");
+        assert_eq!(legacy[0].server_name().as_deref(), Some("rea"));
+        // manager 行本身（id=mcp-manager / mcp-account）不得当作 server
+        assert!(!rows.iter().any(|r| r.row_id == "mcp-manager"));
+        assert!(!rows.iter().any(|r| r.row_id == "mcp-account"));
+        // 脱敏复检：不得含真实用户名
+        assert!(!REAL.contains("Administrator"), "快照必须脱敏（用户名替换为 <user>）");
     }
 }

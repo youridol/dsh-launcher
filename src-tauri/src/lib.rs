@@ -376,12 +376,16 @@ pub fn run() {
             commands::plugin::plugin_uninstall,
             commands::plugin::plugin_sync,
             commands::plugin::plugin_repair,
+            commands::plugin::plugin_version_exemptions,
+            commands::plugin::plugin_allow_version,
+            commands::plugin::plugin_revoke_version,
             commands::plugin::plugin_heal_config,
             // ADR-0007：技能管理（列出 / 启停 / 删除）。
             // 旧共享命令 skill_status/skill_apply/skill_migrate 的前端入口已退役，
             // Rust 后端保留在 core::skill::sharing 供 CLI 使用。
             commands::skill::skill_list,
             commands::skill::skill_set_enabled,
+            commands::skill::skill_set_invocation,
             commands::skill::skill_delete,
             // ADR-0008：技能导入 / 检查更新 / 来源注册表 / 外部打开
             commands::skill::skill_import_url,

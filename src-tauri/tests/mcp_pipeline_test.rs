@@ -91,6 +91,9 @@ foreach ($line in $lines) {
 # A column-0 `- id:` outside the insert list is a directive and resets insert mode.
 # (handled above: the `$indent -eq 0` branch clears $inInsert)
 
+Write-Output '# == @deepseek-ai/dsh-base'
+Write-Output '- id: hmr'
+Write-Output "  name: '@deepseek-ai/dsh-hmr'"
 Write-Output ('# == ' + $path)
 foreach ($d in $declares) {
     $body = @()
@@ -158,9 +161,9 @@ impl Fixture {
             .join("profiles")
             .join("node_modules")
             .join("@deepseek-ai")
-            .join("dsh-mcp-client");
+            .join("dsh-mcp-manager");
         std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(pkg.join("package.json"), r#"{"name":"@deepseek-ai/dsh-mcp-client"}"#)
+        std::fs::write(pkg.join("package.json"), r#"{"name":"@deepseek-ai/dsh-mcp-manager"}"#)
             .unwrap();
         // 假 dsh
         let script = bin.join("fake-dsh.ps1");
@@ -273,7 +276,7 @@ fn list_reports_external_user_rows_with_layer_and_marks() {
 
     let result = fixture.list();
     assert_eq!(result.profile, "web");
-    // `patchReload: live` → 不重启
+    // 官方 HMR 行（@deepseek-ai/dsh-hmr）存在且未禁用 → 就地热应用，不重启
     assert_eq!(result.reload, mcp::ReloadMode::Live);
     assert!(result.prereq.installed, "前置包已就位");
 
@@ -664,7 +667,7 @@ fn add_rejected_with_capability_missing_when_prereq_absent() {
         .join("profiles")
         .join("node_modules")
         .join("@deepseek-ai")
-        .join("dsh-mcp-client");
+        .join("dsh-mcp-manager");
     std::fs::remove_dir_all(&pkg).unwrap();
 
     let listed = fixture.list();
@@ -891,13 +894,16 @@ fn all_operations_report_restarted_false() {
 }
 
 #[test]
-fn reload_mode_requires_restart_for_startup_profile() {
-    let fixture = Fixture::new("reload-startup");
+fn reload_ignores_legacy_patchReload_and_follows_hmr() {
+    // 官方 0.2.3-alpha.4 源码已无 `patchReload` 字段（全仓 0 引用）；生效方式只由
+    // composed 配置里的 `@deepseek-ai/dsh-hmr` 行决定。fixture 的 fake dump 含该行 →
+    // 即便 profile.json 写了 legacy 的 `patchReload: "startup"`，也应判为就地热应用。
+    let fixture = Fixture::new("reload-legacy");
     std::fs::write(
         fixture.dsh_home.join("profiles").join("web").join("package.json"),
         r#"{"name":"dsh-profile-web","dependencies":{},"dsh":{"profile":{"bundles":[],"patchReload":"startup"}}}"#,
     )
     .unwrap();
     let listed = fixture.list();
-    assert_eq!(listed.reload, mcp::ReloadMode::RequiresRestart);
+    assert_eq!(listed.reload, mcp::ReloadMode::Live);
 }

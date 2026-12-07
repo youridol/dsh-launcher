@@ -107,6 +107,8 @@ pub struct ManagedEntry {
     pub disabled: bool,
     /// 归属包名（仅渲染为行尾注释，便于人工排查）
     pub package: Option<String>,
+    /// 该行的模块名（对齐官方 `writePluginEnabled` 的 `id` + `name` 定位；可缺省）
+    pub name: Option<String>,
 }
 
 impl ManagedEntry {
@@ -115,7 +117,14 @@ impl ManagedEntry {
             id: id.into(),
             disabled,
             package,
+            name: None,
         }
+    }
+
+    /// 附带模块名（写入 `  name:` 行，便于官方按 id + name 精确匹配覆盖项）
+    pub fn with_name(mut self, name: Option<String>) -> Self {
+        self.name = name;
+        self
     }
 }
 
@@ -284,7 +293,27 @@ fn parse_block(block: &str) -> Result<Vec<ManagedEntry>, String> {
                 id,
                 disabled: false,
                 package: None,
+                name: None,
             });
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("  name: ") {
+            if line.starts_with("   ") {
+                return Err(format!(
+                    "受管区块出现非法缩进行（只允许 2 空格缩进的 name/disabled）: {}",
+                    line.trim()
+                ));
+            }
+            let Some(last) = entries.last_mut() else {
+                return Err("受管区块出现 name 但没有对应的 - id 行".to_string());
+            };
+            let raw_value = strip_inline_comment(rest).trim();
+            let value = raw_value
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+                .unwrap_or(raw_value)
+                .replace("''", "'");
+            last.name = Some(value);
             continue;
         }
         if let Some(rest) = line.strip_prefix("  disabled: ") {
@@ -311,7 +340,7 @@ fn parse_block(block: &str) -> Result<Vec<ManagedEntry>, String> {
             continue;
         }
         return Err(format!(
-            "受管区块出现非法行（只允许 `- id:` 与 `  disabled:`）: {}",
+            "受管区块出现非法行（只允许 `- id:`、`  name:` 与 `  disabled:`）: {}",
             line.trim()
         ));
     }
@@ -398,6 +427,10 @@ pub fn render_managed_body(entries: &[ManagedEntry], eol: &str) -> String {
             out.push_str(&format!("  # plugin: {pkg}"));
         }
         out.push_str(eol);
+        if let Some(name) = &entry.name {
+            out.push_str(&format!("  name: {}", yaml_quote(name)));
+            out.push_str(eol);
+        }
         out.push_str(&format!(
             "  disabled: {}",
             if entry.disabled { "true" } else { "false" }
@@ -1094,5 +1127,29 @@ mod tests {
         assert!(content.contains("- id: ok"));
         assert_eq!(content.matches(&THIRD.mark_begin()).count(), 1);
         assert_eq!(content.matches(&THIRD.mark_end()).count(), 1);
+    }
+}
+
+
+#[cfg(test)]
+mod name_field_tests {
+    use super::*;
+
+    #[test]
+    fn name_行渲染与解析往返() {
+        let entries = vec![
+            ManagedEntry::new("row-a", true, Some("pkg-a".into()))
+                .with_name(Some("@scope/pkg-a".into())),
+            ManagedEntry::new("row-b", false, None),
+        ];
+        let body = render_managed_body(&entries, "\n");
+        assert!(body.contains("- id: row-a  # plugin: pkg-a\n  name: '@scope/pkg-a'\n  disabled: true\n"), "{body}");
+        // row-b 无 name → 不写 name 行
+        assert!(body.contains("- id: row-b\n  disabled: false\n"), "{body}");
+        let parsed = parse_block(&body).unwrap();
+        let a = parsed.iter().find(|e| e.id == "row-a").unwrap();
+        assert_eq!(a.name.as_deref(), Some("@scope/pkg-a"));
+        let b = parsed.iter().find(|e| e.id == "row-b").unwrap();
+        assert_eq!(b.name, None);
     }
 }

@@ -46,6 +46,32 @@ pub async fn skill_set_enabled(
     Ok(report)
 }
 
+/// 启用/停用技能的某个调用面（`model` = disable-model-invocation，`user` = user-invocable）
+#[tauri::command]
+pub async fn skill_set_invocation(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+    scope: String,
+    enabled: bool,
+) -> Result<skill::ToggleReport, String> {
+    let logger = Arc::clone(&state.logger);
+    let target = PathBuf::from(&path);
+    let parsed = skill::InvocationScope::parse(&scope)
+        .ok_or_else(|| format!("未知调用面: {scope}（只支持 model / user）"))?;
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        skill::manage::set_invocation(&target, &name, parsed, enabled, &logger)
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
+    .map_err(|e| e.message())?;
+    if report.changed {
+        crate::core::events::emit_skill_changed(&app);
+    }
+    Ok(report)
+}
+
 /// 删除技能（移入 `<root>/.trash/`，可恢复）
 #[tauri::command]
 pub async fn skill_delete(

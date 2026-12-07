@@ -1,10 +1,11 @@
 //! MCP 条目模型 —— 受管 MCP 区块的**文本载体**
 //!
-//! 官方事实（`$DSH_SRC`）：
-//! - 一个 MCP server = cordis 配置树中的一行，`name: '@deepseek-ai/dsh-mcp-client'`
-//!   （`packages/mcp/mcp-client/src/index.ts:98-135`）；
+//! 官方事实（`$DSH_SRC`，0.2.3-alpha.4）：
+//! - 一个 MCP server 现在是 `name: '@deepseek-ai/dsh-mcp-manager/server'` 的独立行，
+//!   或 `@deepseek-ai/dsh-mcp-manager` 行 `config.servers` 映射内一条（见 `dump.rs`）；
+//!   旧式 `@deepseek-ai/dsh-mcp-client` 仍兼容读。
 //! - `config` 为 `StdioConfig | StreamableHttpConfig` 联合，字段权威见
-//!   `docs/config-catalog.md:1510-1577`；
+//!   `docs/config-catalog.md`；
 //! - patch 层的声明**必须**包在 `- insert:` 里（否则打印 `patch: entry "X" not found`
 //!   且不产生任何行）；启停是行级 `disabled` 覆盖；
 //! - 插入行 id 沿用官方 README 示例形态 `mcp-<serverName>`。

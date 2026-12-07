@@ -1,0 +1,42 @@
+# 脱敏真实快照（2026-12-07 取自 `dsh --profile web --dump-config` 的 MCP 相关段）。
+# 用户名替换为 <user>，去除 github token 值。锁定 0.2.3-alpha.4 三种 MCP 行形态的解析。
+# == @deepseek-ai/dsh-web-app
+- id: mcp-manager
+  name: '@deepseek-ai/dsh-mcp-manager'
+  inject:
+    - credentials
+- id: mcp-account
+  name: '@deepseek-ai/dsh-mcp-account'
+# == <profile>\cordis.patch.yml
+- id: mcp-hub-chrome-devtools
+  name: '@deepseek-ai/dsh-mcp-manager/server'
+  config:
+    transport: stdio
+    serverName: chrome-devtools
+    command: npx
+    args:
+      - -y
+      - chrome-devtools-mcp@latest
+    toolCallTimeoutMs: 60000
+- id: mcp-hub-playwright
+  name: '@deepseek-ai/dsh-mcp-manager/server'
+  config:
+    transport: stdio
+    serverName: playwright
+    command: npx
+    args: [ '-y', '@playwright/mcp@latest' ]
+- id: mcp-hub-github
+  name: '@deepseek-ai/dsh-mcp-manager/server'
+  config:
+    transport: stdio
+    serverName: github
+    command: <user>\.dsh\mcp\github-mcp-server.exe
+    args: [stdio]
+# == <home>\cordis.patch.yml
+- id: rea-mcp
+  name: '@deepseek-ai/dsh-mcp-client'
+  config:
+    serverName: rea
+    transport: stdio
+    command: node
+    args: [Y:\rea\scripts\rea.mjs, mcp]

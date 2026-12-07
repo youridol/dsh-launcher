@@ -39,6 +39,9 @@ dsh-launcher — deepseek-harness 启动器与管理器
   dsh-launcher plugin uninstall <package>
   dsh-launcher plugin sync [--check] [--package <p>]
   dsh-launcher plugin repair [--package <p>]
+  dsh-launcher plugin version-exemptions [--json]
+  dsh-launcher plugin allow-version <name@version> --dsh-version <exact> [--accept-risk]
+  dsh-launcher plugin revoke-version <name@version> --dsh-version <exact>
     dsh-launcher skill status [--json]
   dsh-launcher skill apply [--mode auto|link|config] [--resource skills|agents-md|context-md]
   dsh-launcher skill repair-links [--json]
@@ -113,7 +116,7 @@ pub fn run(args: &[String]) -> i32 {
 fn run_plugin(args: &[String], logger: &Arc<Logger>, process: &Arc<ProcessManager>) -> i32 {
     let json = has_flag(args, "--json");
     let Some(action) = args.first().map(String::as_str) else {
-        eprintln!("plugin 需要动作：list|install|enable|disable|uninstall|sync|repair");
+        eprintln!("plugin 需要动作：list|install|enable|disable|uninstall|sync|repair|version-exemptions|allow-version|revoke-version");
         return 2;
     };
     match action {
@@ -240,6 +243,51 @@ fn run_plugin(args: &[String], logger: &Arc<Logger>, process: &Arc<ProcessManage
                         return print_json(&result);
                     } else {
                         println!("{}", result.message);
+                    }
+                    0
+                }
+                Err(error) => report(error),
+            }
+        }
+        "version-exemptions" => match plugin::version_exemptions(MANAGED_PROFILE) {
+            Ok(value) => {
+                if json {
+                    return print_json(&value);
+                }
+                match serde_json::to_string_pretty(&value) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        eprintln!("序列化失败: {e}");
+                        return 1;
+                    }
+                }
+                0
+            }
+            Err(error) => report(error),
+        },
+        "allow-version" | "revoke-version" => {
+            let Some(package_version) = positional(args, 1) else {
+                eprintln!("用法: dsh-launcher plugin {action} <name@version> --dsh-version <exact> [--accept-risk]");
+                return 2;
+            };
+            let Some(dsh_version) = flag_value(args, "--dsh-version") else {
+                eprintln!("缺少 --dsh-version <exact>");
+                return 2;
+            };
+            let allow = action == "allow-version";
+            let accept_risk = has_flag(args, "--accept-risk");
+            match plugin::set_version_exemption(
+                MANAGED_PROFILE,
+                &package_version,
+                &dsh_version,
+                allow,
+                accept_risk,
+            ) {
+                Ok(message) => {
+                    if json {
+                        return print_json(&serde_json::json!({ "message": message }));
+                    } else {
+                        println!("{message}");
                     }
                     0
                 }

@@ -93,7 +93,9 @@ pub struct SkillEntry {
     pub description: String,
     /// frontmatter 的 `whenToUse`
     pub when_to_use: Option<String>,
-    /// 可用状态
+    /// 用户调用面是否允许（`user-invocable !== false`，官方 0.2.3-alpha.4 语义）
+    pub user_invocable: bool,
+    /// 可用状态（模型调用面）
     pub state: SkillState,
     /// 根标识
     pub source: String,
@@ -233,6 +235,29 @@ fn super_top_level_key(line: &str) -> Option<(&str, &str)> {
     Some((key, &line[colon + 1..]))
 }
 
+/// 官方 0.2.3-alpha.4：legacy camelCase 键一旦出现整条技能被丢弃。
+/// 返回命中的 legacy 键名（供面板如实标为不可用，而不是显示成可用）。
+fn detect_legacy_invocation_key(text: &str) -> Option<&'static str> {
+    const LEGACY: [&str; 3] = ["disableModelInvocation", "modelInvocable", "userInvocable"];
+    let lines: Vec<&str> = text.split('\n').collect();
+    let first = lines.first().map(|l| l.strip_suffix('\r').unwrap_or(l))?;
+    if first != "---" {
+        return None;
+    }
+    for raw in lines.iter().skip(1) {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line == "---" {
+            break;
+        }
+        if let Some((key, _)) = super_top_level_key(line) {
+            if let Some(hit) = LEGACY.iter().find(|&&legacy| legacy == key) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
 /// 去掉一对匹配的单/双引号（保留内部转义原样，只读展示用）
 fn unquote(value: &str) -> String {
     let bytes = value.as_bytes();
@@ -301,6 +326,7 @@ fn parse_entry(
             name: display_name,
             description: String::new(),
             when_to_use: None,
+            user_invocable: false,
             state: SkillState::Unreadable,
             source: root.source.to_string(),
             rank: root.rank,
@@ -316,27 +342,46 @@ fn parse_entry(
     let description = read_string_field(&text, "description");
     let when_to_use = read_string_field(&text, "whenToUse");
 
-    let (state, reason) = match (&name, &description) {
-        (Some(_), Some(_)) => match frontmatter::disable_state(&text) {
-            DisableState::Unset | DisableState::Enabled => (SkillState::Enabled, None),
-            DisableState::Disabled => (SkillState::Disabled, None),
-            DisableState::Conflict => (
-                SkillState::Conflict,
-                Some("disable-model-invocation 重复或值非规范 true/false".to_string()),
-            ),
-            DisableState::Unreadable => (
+    // 用户调用面（`user-invocable !== false`）：缺省/true 允许，false 关闭
+    let user_invocable = matches!(
+        frontmatter::user_invocable_state(&text),
+        DisableState::Enabled | DisableState::Unset
+    );
+
+    // 官方 0.2.3-alpha.4：出现 legacy 键（camelCase）即整条技能被丢弃。
+    // 与官方一致——本面板把它标为不可用，而不是显示成一个"可用"的假象。
+    let legacy_key = detect_legacy_invocation_key(&text);
+
+    let (state, reason) = if let Some(key) = legacy_key {
+        (
+            SkillState::Unreadable,
+            Some(format!(
+                "含官方不支持的 legacy 键 {key}（官方会丢弃该技能，请改用规范 kebab-case 键）"
+            )),
+        )
+    } else {
+        match (&name, &description) {
+            (Some(_), Some(_)) => match frontmatter::disable_state(&text) {
+                DisableState::Unset | DisableState::Enabled => (SkillState::Enabled, None),
+                DisableState::Disabled => (SkillState::Disabled, None),
+                DisableState::Conflict => (
+                    SkillState::Conflict,
+                    Some("disable-model-invocation 重复或值非规范 true/false".to_string()),
+                ),
+                DisableState::Unreadable => (
+                    SkillState::Unreadable,
+                    Some("frontmatter 缺失或未闭合".to_string()),
+                ),
+            },
+            (None, _) => (
                 SkillState::Unreadable,
-                Some("frontmatter 缺失或未闭合".to_string()),
+                Some("frontmatter 缺少必填字段 name".to_string()),
             ),
-        },
-        (None, _) => (
-            SkillState::Unreadable,
-            Some("frontmatter 缺少必填字段 name".to_string()),
-        ),
-        (_, None) => (
-            SkillState::Unreadable,
-            Some("frontmatter 缺少必填字段 description".to_string()),
-        ),
+            (_, None) => (
+                SkillState::Unreadable,
+                Some("frontmatter 缺少必填字段 description".to_string()),
+            ),
+        }
     };
 
     SkillEntry {
@@ -344,6 +389,7 @@ fn parse_entry(
         name: name.unwrap_or(display_name),
         description: description.unwrap_or_default(),
         when_to_use,
+        user_invocable,
         state,
         source: root.source.to_string(),
         rank: root.rank,
@@ -572,5 +618,28 @@ mod tests {
     fn 嵌套映射的同名键不被当作顶层() {
         let text = "---\nname: rust-skills\nmetadata:\n  name: nested\n---\n";
         assert_eq!(read_string_field(text, "name").unwrap(), "rust-skills");
+    }
+}
+
+
+#[cfg(test)]
+mod legacy_key_tests {
+    use super::*;
+
+    #[test]
+    fn 检测官方拒绝的_legacy_键() {
+        // 官方 0.2.3-alpha.4：出现任一 camelCase 键即整条技能被丢弃
+        for key in ["disableModelInvocation", "modelInvocable", "userInvocable"] {
+            let text = format!("---\nname: x\ndescription: y\n{key}: false\n---\n\nBody.\n");
+            assert_eq!(detect_legacy_invocation_key(&text), Some(key), "{key}");
+        }
+        // 规范 kebab-case 键不算 legacy
+        let ok = "---\nname: x\ndescription: y\ndisable-model-invocation: true\nuser-invocable: false\n---\n";
+        assert_eq!(detect_legacy_invocation_key(ok), None);
+        // 无 frontmatter → 不误报
+        assert_eq!(detect_legacy_invocation_key("# no frontmatter\nuserInvocable: false\n"), None);
+        // 嵌套（缩进）的同名键不算顶层 legacy（不是官方顶层字段）
+        let nested = "---\nname: x\nmetadata:\n  userInvocable: true\n---\n";
+        assert_eq!(detect_legacy_invocation_key(nested), None);
     }
 }

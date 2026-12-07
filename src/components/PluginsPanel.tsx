@@ -13,15 +13,19 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import {
   listenPluginChanged,
+  pluginAllowVersion,
   pluginInstall,
   pluginList,
   pluginHealConfig,
   pluginRepair,
+  pluginRevokeVersion,
   pluginSetState,
   pluginSync,
   pluginUninstall,
+  pluginVersionExemptions,
   type PluginList,
   type PluginOrigin,
+  type PluginVersionExemptions,
   type PluginView,
   type RowView,
   type SyncReport,
@@ -95,7 +99,21 @@ export default function PluginsPanel() {
   const [origin, setOrigin] = useState<PluginOrigin>("upstream");
   const [syncReport, setSyncReport] = useState<SyncReport | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  // 版本豁免（官方 allow/revoke/version-exemptions）
+  const [exemptions, setExemptions] = useState<PluginVersionExemptions>({});
+  const [exPkgVersion, setExPkgVersion] = useState("");
+  const [exDshVersion, setExDshVersion] = useState("");
+  const [exAcceptRisk, setExAcceptRisk] = useState(false);
   const mounted = useRef(true);
+
+  const refreshExemptions = useCallback(async () => {
+    try {
+      const value = await pluginVersionExemptions();
+      if (mounted.current) setExemptions(value);
+    } catch {
+      // 版本豁免是辅助信息：读取失败不阻塞插件列表（多为 dsh 未安装/不可执行）
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -118,6 +136,16 @@ export default function PluginsPanel() {
   // 统一走 useTauriEvent（ADR-0009 D7）：此前用 `.then()` 无 `.catch` 且无竞态保护
   useRefreshOnEvent(listenPluginChanged, () => refresh(), [refresh]);
 
+  // 版本豁免：挂载即读，并在插件变更后一并刷新
+  useEffect(() => {
+    refreshExemptions();
+  }, [refreshExemptions]);
+  useRefreshOnEvent(
+    listenPluginChanged,
+    () => refreshExemptions(),
+    [refreshExemptions],
+  );
+
   /** 统一封装：占用 busy 标记 → 执行 → 刷新 → 提示 */
   async function run(key: string, action: () => Promise<string>) {
     setBusy(key);
@@ -130,6 +158,56 @@ export default function PluginsPanel() {
     } finally {
       if (mounted.current) setBusy(null);
     }
+  }
+
+  /** 允许某精确版本（官方 allow-version --accept-risk） */
+  async function allowExemption() {
+    const pkgVersion = exPkgVersion.trim();
+    const dshVersion = exDshVersion.trim();
+    if (!pkgVersion || !pkgVersion.includes("@")) {
+      toast.info("请填写 <name@version>，如 pkg@1.2.3");
+      return;
+    }
+    if (!dshVersion) {
+      toast.info("请填写精确的 dsh 版本（含预发布后缀）");
+      return;
+    }
+    if (!exAcceptRisk) {
+      toast.info("允许不兼容版本需勾选「接受风险」");
+      return;
+    }
+    await run("allow-version", async () => {
+      const message = await pluginAllowVersion(pkgVersion, dshVersion, true);
+      setExPkgVersion("");
+      setExDshVersion("");
+      setExAcceptRisk(false);
+      return message || `已允许 ${pkgVersion} 于 dsh ${dshVersion}`;
+    });
+    await refreshExemptions();
+  }
+
+  /** 撤销某精确版本豁免（官方 revoke-version） */
+  async function revokeExemption(key: string) {
+    const record = exemptions[key];
+    const rec =
+      record && typeof record === "object"
+        ? (record as Record<string, unknown>)
+        : undefined;
+    const runtime =
+      typeof rec?.runtimeVersion === "string"
+        ? rec.runtimeVersion
+        : typeof rec?.dshVersion === "string"
+          ? rec.dshVersion
+          : "";
+    if (!runtime) {
+      toast.error("缺少该豁免对应的 dsh 版本，无法直接撤销；请在 CLI 执行 dsh plugin revoke-version");
+      return;
+    }
+    await run(`revoke:${key}`, async () => {
+      const message = await pluginRevokeVersion(key, runtime);
+      return message || `已撤销 ${key}`;
+    });
+    await refreshExemptions();
   }
 
   async function toggle(item: PluginView, next: boolean) {
@@ -459,6 +537,55 @@ export default function PluginsPanel() {
           </div>
         </>
       )}
+      <Separator />
+      <div className="space-y-2 text-[11px]">
+        <div className="text-xs font-medium">版本豁免（官方 allow / revoke / version-exemptions）</div>
+        <p className="text-muted-foreground">
+          仅在插件与当前 dsh 版本不兼容、且你确认接受风险时使用；豁免只对精确的 package@version + dsh 版本生效。允许/撤销均走官方 <code className="dsh-code">dsh plugin</code> 通道。
+        </p>
+        {Object.keys(exemptions).length === 0 ? (
+          <div className="text-muted-foreground">无版本豁免</div>
+        ) : (
+          Object.entries(exemptions).map(([key, val]) => (
+            <div key={key} className="flex flex-wrap items-center gap-1.5">
+              <Badge variant="outline">{key}</Badge>
+              <span className="min-w-0 flex-1 break-all text-muted-foreground">{JSON.stringify(val)}</span>
+              <Button variant="ghost" size="sm" disabled={busy !== null} onClick={() => revokeExemption(key)}>撤销</Button>
+            </div>
+          ))
+        )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Input
+            value={exPkgVersion}
+            onChange={(e) => setExPkgVersion(e.target.value)}
+            placeholder="name@version（如 pkg@1.2.3）"
+            className="min-w-[12rem] flex-1 text-xs"
+          />
+          <Input
+            value={exDshVersion}
+            onChange={(e) => setExDshVersion(e.target.value)}
+            placeholder="dsh 精确版本（如 0.2.3-alpha.4）"
+            className="min-w-[10rem] flex-1 text-xs"
+          />
+          <label className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+            <input
+              type="checkbox"
+              className="dsh-checkbox"
+              checked={exAcceptRisk}
+              onChange={(e) => setExAcceptRisk(e.target.checked)}
+            />
+            接受风险
+          </label>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={busy !== null || !exAcceptRisk || !exPkgVersion.trim() || !exDshVersion.trim()}
+            onClick={allowExemption}
+          >
+            允许
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }

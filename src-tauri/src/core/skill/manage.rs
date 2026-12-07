@@ -19,6 +19,39 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// 技能的调用面（0.2.3-alpha.4 两个独立开关）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationScope {
+    /// 模型可调用：`disable-model-invocation`
+    Model,
+    /// 用户可调用：`user-invocable`
+    User,
+}
+
+impl InvocationScope {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "model" => Some(InvocationScope::Model),
+            "user" => Some(InvocationScope::User),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InvocationScope::Model => "model",
+            InvocationScope::User => "user",
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            InvocationScope::Model => "模型可调用",
+            InvocationScope::User => "用户可调用",
+        }
+    }
+}
+
 /// 备份根目录：`%LOCALAPPDATA%\dsh-launcher\backups\skills`
 ///
 /// 与插件的 `backups\plugins`、MCP 的 `backups\mcp` 平级，互不干扰。
@@ -110,7 +143,7 @@ fn backup_skill(skill_path: &Path, name: &str, original: &str) -> Result<PathBuf
 
 /// 复验：重新读取文件，确认 frontmatter 仍可解析、`name`/`description` 仍在、
 /// 且目标键取值符合预期。任一不成立即需回滚。
-fn verify_after_write(skill_path: &Path, expect_disabled: bool) -> Result<(), String> {
+fn verify_after_write(skill_path: &Path, scope: InvocationScope, expect_enabled: bool) -> Result<(), String> {
     let text = std::fs::read_to_string(skill_path)
         .map_err(|e| format!("复验读取失败: {e}"))?;
     let name = scan::resolve_managed_field(&text, "name");
@@ -121,18 +154,22 @@ fn verify_after_write(skill_path: &Path, expect_disabled: bool) -> Result<(), St
     if description.is_none() {
         return Err("复验失败：写入后 frontmatter 的 description 丢失".to_string());
     }
-    let state = frontmatter::disable_state(&text);
-    let ok = if expect_disabled {
-        state == frontmatter::DisableState::Disabled
-    } else {
+    let state = match scope {
+        InvocationScope::Model => frontmatter::disable_state(&text),
+        InvocationScope::User => frontmatter::user_invocable_state(&text),
+    };
+    let ok = if expect_enabled {
         matches!(
             state,
             frontmatter::DisableState::Enabled | frontmatter::DisableState::Unset
         )
+    } else {
+        state == frontmatter::DisableState::Disabled
     };
     if !ok {
         return Err(format!(
-            "复验失败：写入后 disable-model-invocation 取值不符合预期（当前 {state:?}）"
+            "复验失败：写入后 {} 取值不符合预期（当前 {state:?}）",
+            scope.label()
         ));
     }
     Ok(())
@@ -184,10 +221,11 @@ fn assert_identity(skill_path: &Path, declared_name: &str) -> Result<PathBuf, Sk
     Ok(root_path)
 }
 
-/// 启用/停用技能（单一开关 = `disable-model-invocation`）
-pub fn set_enabled(
+/// 启用/停用技能的某个调用面（模型面 / 用户面）。
+pub fn set_invocation(
     skill_path: &Path,
     declared_name: &str,
+    scope: InvocationScope,
     enabled: bool,
     logger: &Arc<Logger>,
 ) -> Result<ToggleReport, SkillError> {
@@ -203,8 +241,11 @@ pub fn set_enabled(
         .ok_or_else(|| SkillError::NotManaged("文件不存在".to_string()))?;
 
     // ④ 外科手术（严格：任何歧义即拒绝）
-    let toggle = frontmatter::set_disable_model_invocation(&original, !enabled)
-        .map_err(SkillError::Frontmatter)?;
+    let toggle = match scope {
+        InvocationScope::Model => frontmatter::set_disable_model_invocation(&original, !enabled),
+        InvocationScope::User => frontmatter::set_user_invocable(&original, enabled),
+    }
+    .map_err(SkillError::Frontmatter)?;
 
     let new_text = match toggle {
         // ⑤ 幂等：已是目标状态 → 不写盘、不备份、不发事件
@@ -212,7 +253,7 @@ pub fn set_enabled(
             let word = if enabled { "启用" } else { "停用" };
             return Ok(ToggleReport {
                 changed: false,
-                message: format!("{declared_name} 已是「{word}」状态，无需变更"),
+                message: format!("{declared_name} 的「{}」已是「{word}」状态，无需变更", scope.label()),
                 backup: None,
             });
         }
@@ -224,13 +265,12 @@ pub fn set_enabled(
 
     // ⑦ 原子写入
     if let Err(error) = write_atomic_md(skill_path, &new_text) {
-        // 写入失败：目标未被替换（原子写保证），但可能留下临时文件
         logger.warn(&format!("技能写入失败 {declared_name}: {error}"));
         return Err(SkillError::Io(error));
     }
 
     // ⑧ 复验；失败即回滚
-    if let Err(error) = verify_after_write(skill_path, !enabled) {
+    if let Err(error) = verify_after_write(skill_path, scope, enabled) {
         logger.warn(&format!("技能写入复验失败，回滚 {declared_name}: {error}"));
         if let Err(rollback_error) = rollback(skill_path, &original) {
             return Err(SkillError::Io(format!(
@@ -243,14 +283,28 @@ pub fn set_enabled(
 
     let word = if enabled { "启用" } else { "停用" };
     logger.info(&format!(
-        "技能 {declared_name} 已{word}（dsh live 热重载，无需重启；备份 {}）",
+        "技能 {declared_name} 的「{}」已{word}（dsh live 热重载，无需重启；备份 {}）",
+        scope.label(),
         backup_path.display()
     ));
     Ok(ToggleReport {
         changed: true,
-        message: format!("{declared_name} 已{word}（dsh 热重载生效，无需重启）"),
+        message: format!(
+            "{declared_name} 的「{}」已{word}（dsh 热重载生效，无需重启）",
+            scope.label()
+        ),
         backup: Some(backup_path.display().to_string()),
     })
+}
+
+/// 兼容旧调用：只切换模型调用面（`disable-model-invocation`）。
+pub fn set_enabled(
+    skill_path: &Path,
+    declared_name: &str,
+    enabled: bool,
+    logger: &Arc<Logger>,
+) -> Result<ToggleReport, SkillError> {
+    set_invocation(skill_path, declared_name, InvocationScope::Model, enabled, logger)
 }
 
 /// 删除技能（移入回收站，可恢复）

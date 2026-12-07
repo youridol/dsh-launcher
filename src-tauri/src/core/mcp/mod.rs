@@ -1,7 +1,10 @@
 //! MCP Server 管理服务门面（ADR-0006 Part A）
 //!
 //! 官方机制（`$DSH_SRC`，逐条标注出处见各子模块）：
-//! - 一个 MCP server = cordis 配置树中的一行（`name: '@deepseek-ai/dsh-mcp-client'`）；
+//! - 0.2.3-alpha.4 起 MCP 由 `@deepseek-ai/dsh-mcp-manager` 统一管理；server 有三种形态：
+//!   ① `@deepseek-ai/dsh-mcp-manager/server` 独立行（主形态，启动器新写用它）；
+//!   ② manager 行 `config.servers` 映射内一条（dsh 设置页拥有，只读）；
+//!   ③ 旧式 `@deepseek-ai/dsh-mcp-client` 独立行（兼容读）；三者共享同一 serverName 命名空间；
 //! - patch 层的声明必须包在 `- insert:` 里；启停是行级 `disabled` 覆盖；
 //! - 机器级 `$DSH_HOME/cordis.patch.yml` 是**最后持久层**，其定向条目可命中
 //!   任何更早层（bundle / profile / home 用户区）声明的行；
@@ -31,22 +34,24 @@ use crate::core::logging::Logger;
 use crate::core::mcp::entry::{McpBlock, McpDeclare, McpDirective, McpTransport};
 use crate::core::mcp::prereq::{PrereqState, PrereqView};
 use crate::core::mcp::state::{
-    McpAction, McpOrigin, McpServerView, McpTransportView,
+    McpAction, McpOrigin, McpServerView, McpSource, McpTransportView,
 };
-use crate::core::plugin::dump::{self, McpRow};
+use crate::core::plugin::dump::{self, McpRow, McpRowKind};
 use crate::core::plugin::managed;
+use crate::core::plugin::reload;
 use crate::core::plugin::state::{PluginError, PluginErrorKind};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// `list.reload` 取值（由 profile 的 `patchReload` 决定，ADR §State Machine 2）
+/// `list.reload` 取值（由官方 `@deepseek-ai/dsh-hmr` 能力决定）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReloadMode {
-    /// 官方注册了 watcher（`patchReload === "live"`）→ 就地热重载，不重启
+    /// 官方 HMR 可用（`@deepseek-ai/dsh-hmr` 行未被字面禁用）→ profile/home patch 改动
+    /// 由 HMR 就地 recomposition 热更新，不重启 dsh
     Live,
-    /// 无 watcher（`patchReload === "startup"`）→ 改动需重启 dsh
+    /// 官方 HMR 不可用（`hmr` 行被字面禁用或缺失）→ 改动需重启 dsh
     RequiresRestart,
 }
 
@@ -142,18 +147,26 @@ fn read_block() -> Result<McpBlock, PluginError> {
 
 /// 只读合成树（`dsh --profile web --dump-config`，带超时、不启动插件）。
 fn dump_tree() -> Result<Vec<McpRow>, PluginError> {
-    let text = crate::core::profile::dump_config(MANAGED_PROFILE)?;
-    Ok(dump::mcp_rows(&text))
+    Ok(dump::mcp_rows(&dump_text()?))
 }
 
-/// 读取 profile 的 `patchReload`（决定 `list.reload`）。
-fn reload_mode() -> ReloadMode {
-    let Ok(dir) = dshhome::profile_dir(MANAGED_PROFILE) else {
-        return ReloadMode::RequiresRestart;
-    };
-    match crate::core::profile::read_manifest(&dir) {
-        Ok(manifest) if manifest.patch_reload.as_deref() == Some("live") => ReloadMode::Live,
-        _ => ReloadMode::RequiresRestart,
+/// 只读合成树原文（供 `list` 一次 dump 同时取 MCP 行与 HMR 能力）。
+fn dump_text() -> Result<String, PluginError> {
+    crate::core::profile::dump_config(MANAGED_PROFILE)
+}
+
+/// 生效方式由**官方 HMR 能力**决定（对齐 `reload::hmr_available_in`）。
+///
+/// 事实（`@deepseek-ai/dsh-hmr`）：HMR 初始化时 watch **profile 与 home 两个 user patch**
+/// 及 profile manifest；这两个 patch 文件的改动触发 recomposition，即就地热应用。故只要
+/// composed 配置里 `@deepseek-ai/dsh-hmr` 行未被字面禁用（`!!js` 表达式在 profile 上下文
+/// 求值为启用，视为可用），MCP 写 home patch 就是**热更新**，无需重启。旧实现按已废弃的
+/// `patchReload` 字段判定，恒判 requires-restart，与本机真实 HMR 能力不符。
+fn reload_from_sections(sections: &[dump::DumpSection]) -> ReloadMode {
+    if reload::hmr_available_in(sections) {
+        ReloadMode::Live
+    } else {
+        ReloadMode::RequiresRestart
     }
 }
 
@@ -174,6 +187,11 @@ fn build_views(block: &McpBlock, tree: &[McpRow]) -> Vec<McpServerView> {
             let server_name = row.server_name()?;
             let origin = state::derive_origin(block, &row.row_id);
             let duplicate = counts.get(&server_name).copied().unwrap_or(0) > 1;
+            let source = match row.kind {
+                McpRowKind::ManagerServer => McpSource::ManagerServer,
+                McpRowKind::ServersMap => McpSource::ServersMap,
+                McpRowKind::LegacyClient => McpSource::LegacyClient,
+            };
             Some(McpServerView {
                 server_name,
                 row_id: row.row_id.clone(),
@@ -187,6 +205,8 @@ fn build_views(block: &McpBlock, tree: &[McpRow]) -> Vec<McpServerView> {
                 summary: row.summary(),
                 disabled: state::effective_disabled(Some(row)),
                 marks: state::derive_marks(row, duplicate),
+                source,
+                managed_by_settings: matches!(source, McpSource::ServersMap),
             })
         })
         .collect();
@@ -196,7 +216,7 @@ fn build_views(block: &McpBlock, tree: &[McpRow]) -> Vec<McpServerView> {
 
 /// `list`：只读发现（覆盖合成树全量 mcp 行）。
 ///
-/// 前置缺失（`dsh-mcp-client` 不可解析）时仍返回空/完整列表 + 前置横幅 ——
+/// 前置缺失（`@deepseek-ai/dsh-mcp-manager` 不可解析）时仍返回空/完整列表 + 前置横幅 ——
 /// 前置只影响 `add`，不阻塞 `list`（ADR §State Machine 3）。
 pub fn list(logger: &Arc<Logger>) -> Result<McpListResult, PluginError> {
     let prereq = prereq::probe(MANAGED_PROFILE);
@@ -207,11 +227,13 @@ pub fn list(logger: &Arc<Logger>) -> Result<McpListResult, PluginError> {
         ));
     }
     let block = read_block()?;
-    let tree = dump_tree()?;
+    let text = dump_text()?;
+    let tree = dump::mcp_rows(&text);
+    let sections = dump::parse_dump(&text).map_err(|e| PluginError::internal(e))?;
     let servers = build_views(&block, &tree);
     Ok(McpListResult {
         profile: MANAGED_PROFILE.to_string(),
-        reload: reload_mode(),
+        reload: reload_from_sections(&sections),
         prereq: PrereqView::from_state(&prereq),
         servers,
     })
@@ -525,7 +547,7 @@ pub fn add(spec: &McpAddSpec, logger: &Arc<Logger>) -> Result<OpResult, PluginEr
         }
     }
 
-    // 前置：`dsh-mcp-client` 不可解析时拒绝 add（CapabilityMissing = 6）
+    // 前置：`@deepseek-ai/dsh-mcp-manager` 不可解析时拒绝 add（CapabilityMissing = 6）
     if !matches!(prereq::probe(MANAGED_PROFILE), PrereqState::Installed) {
         return Err(PluginError::new(
             PluginErrorKind::CapabilityMissing,
@@ -654,6 +676,11 @@ pub fn set_state(
             "内部不一致：{server_name} 通过状态校验后目标行丢失"
         )));
     };
+    if matches!(row.kind, McpRowKind::ServersMap) {
+        return Err(PluginError::illegal(format!(
+            "MCP server {server_name} 由 dsh 设置页管理（`config.servers` 映射），启动器不接管其启停；请在 dsh 设置页修改"
+        )));
+    }
     let row_id = row.row_id.clone();
     let desired = action.desired_disabled();
 
@@ -720,6 +747,11 @@ pub fn remove(server_name: &str, logger: &Arc<Logger>) -> Result<OpResult, Plugi
             "MCP server {server_name} 不存在（合成树中没有该 serverName 的行）"
         )));
     };
+    if matches!(row.kind, McpRowKind::ServersMap) {
+        return Err(PluginError::illegal(format!(
+            "MCP server {server_name} 由 dsh 设置页管理（`config.servers` 映射），启动器不能删除；请在 dsh 设置页处理"
+        )));
+    }
     let row_id = row.row_id.clone();
     let block = read_block()?;
     let origin = state::derive_origin(&block, &row_id);

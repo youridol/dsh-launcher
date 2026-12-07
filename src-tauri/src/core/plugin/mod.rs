@@ -645,6 +645,39 @@ fn rows_for(discovered: &Discovered, package: &str) -> (Vec<String>, Vec<RowStat
     (ids, states)
 }
 
+/// 段 owner 是否为「用户 patch 层」（绝对路径 / 盘符路径），用于区分 bundle 层。
+///
+/// bundle 包名（如 `@scope/pkg`）只含正斜杠，不含反斜杠或盘符冒号；用户 patch 层
+/// 是绝对文件路径。仅供 bundle 默认态判定与影子恢复使用。
+fn is_user_patch_layer(owner: &str) -> bool {
+    owner.contains('\\')
+        || (owner.len() >= 2 && owner.as_bytes()[1] == b':')
+        || owner.starts_with('/')
+}
+
+/// 某行在 **bundle 层**（非用户 patch 层）的默认 `disabled` 字面值（对齐官方
+/// `writePluginEnabled` 的 implied 口径：只看 bundle 层，不看 home / profile 覆盖）。
+///
+/// - 返回 `Some(disabled)`：bundle 层对该行给出了字面量 disabled；
+/// - 返回 `None`：该行不在任何 bundle 层，或其 disabled 是 `!!js` 表达式（无法判定）。
+fn bundle_default_disabled(sections: &[DumpSection], row_id: &str) -> Option<bool> {
+    let mut result: Option<bool> = None;
+    for section in sections {
+        if is_user_patch_layer(&section.owner) {
+            continue;
+        }
+        for row in &section.rows {
+            if row.id == row_id {
+                result = match &row.disabled {
+                    Some(dump::DisabledValue::Bool(value)) => Some(*value),
+                    _ => None,
+                };
+            }
+        }
+    }
+    result
+}
+
 /// 影子恢复行判定（v0.9.7，修复 2026-09-16 故障）：
 ///
 /// 部分插件采用「禁用官方行 + 子类替换」模式——插件 bundle patch 把官方行
@@ -871,6 +904,28 @@ fn set_state_inner(
             action.as_str()
         )));
     }
+    // ===== 对齐官方 writePluginEnabled：只记录「偏离 bundle 默认」的覆盖 =====
+    //
+    // 官方口径：若 bundle 层（不含 home / profile 覆盖）对该行给出的字面 disabled 已等于
+    // 期望值，则该覆盖项是冗余的——不写；已存在则删除。仅对 bundle 默认态无法判定（表达式 /
+    // 不在 bundle 层）的行写覆盖。同时把 dump 里该行的模块名一并写入覆盖项（id + name 定位）。
+    let dump_index = dump::index_by_id(&discovered.sections);
+    let mut effective_updates: Vec<ManagedEntry> = Vec::new();
+    let mut redundant_ids: Vec<String> = Vec::new();
+    for entry in &updates {
+        match bundle_default_disabled(&discovered.sections, &entry.id) {
+            // bundle 默认已等于期望 → 覆盖冗余，登记删除（不写）
+            Some(default_disabled) if default_disabled == entry.disabled => {
+                redundant_ids.push(entry.id.clone());
+            }
+            _ => {
+                let module_name = dump_index
+                    .get(&entry.id)
+                    .and_then(|(_, row)| row.name.clone());
+                effective_updates.push(entry.clone().with_name(module_name));
+            }
+        }
+    }
     // 影子恢复行（v0.9.7，修复「插件禁用官方行+子类替换」模式下的孤儿服务）：
     // disable → 对被本插件替换的官方行写启用行（保证服务有人提供），
     //           并把恢复清单记入注册表（shadow_restored）；
@@ -913,7 +968,9 @@ fn set_state_inner(
                 ids,
             )
         };
-    let mut all_updates = updates.clone();
+    let mut remove_ids = remove_ids;
+    remove_ids.extend(redundant_ids.iter().cloned());
+    let mut all_updates = effective_updates.clone();
     all_updates.extend(shadow_updates.iter().cloned());
     let desired_entries = managed::upsert(existing.clone(), &all_updates, &remove_ids);
     let outcome = managed::apply_block(&patch_path, &desired_entries).map_err(|e| {
@@ -941,7 +998,7 @@ fn set_state_inner(
         let text = profile::dump_config(profile_name)?;
         let sections = dump::parse_dump(&text).map_err(|e| PluginError::internal(e))?;
         let index = dump::index_by_id(&sections);
-        for entry in &updates {
+        for entry in &effective_updates {
             let Some((_, row)) = index.get(&entry.id) else {
                 return Err(PluginError::verification(format!(
                     "校验失败：行 {} 在 dump 中不存在",
@@ -1003,7 +1060,7 @@ fn set_state_inner(
     let message = format!(
         "{package} 已{}（{} 行；dsh live 热重载，无需重启）",
         if enabled { "启用" } else { "禁用" },
-        updates.len()
+        effective_updates.len()
     );
     logger.info(&message);
     Ok(OpResult::changed(message, false, Some(package.to_string())))
@@ -2544,4 +2601,89 @@ mod tests {
         ];
         assert!(shadow_restore_rows(&d, "@some-plugin").is_empty());
     }
+}
+
+// ==================== 版本豁免（官方 dsh plugin allow/revoke/version-exemptions）====================
+//
+// 官方 `apps/cli/src/plugin.ts::versionCommand` 提供三条子命令：
+// - `dsh plugin --profile <p> version-exemptions`：打印当前豁免 JSON（对象）；
+// - `dsh plugin --profile <p> allow-version <name@version> --dsh-version <exact> --accept-risk`；
+// - `dsh plugin --profile <p> revoke-version <name@version> --dsh-version <exact>`。
+// 启动器只做**薄转发**（不复制官方判定逻辑，不写上游兼容文件），完全复用官方通道。
+
+/// 读取当前 profile 的版本豁免（官方 `dsh plugin version-exemptions`，输出为 JSON 对象）。
+pub fn version_exemptions(profile_name: &str) -> Result<serde_json::Value, PluginError> {
+    let args = vec![
+        "plugin".to_string(),
+        "--profile".to_string(),
+        profile_name.to_string(),
+        "version-exemptions".to_string(),
+    ];
+    let out = profile::run_dsh(&args, profile::QUERY_TIMEOUT)?;
+    let stdout = crate::core::text::decode(&out.stdout);
+    if !out.status.success() {
+        let stderr = crate::core::text::decode(&out.stderr);
+        return Err(PluginError::internal(format!(
+            "dsh plugin version-exemptions 失败（退出码 {}）：{}",
+            out.status.code().unwrap_or(-1),
+            stderr.trim()
+        )));
+    }
+    let text = stdout.trim();
+    if text.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_str(text).map_err(|e| {
+        PluginError::internal(format!("解析 version-exemptions JSON 失败: {e}；原始输出: {text}"))
+    })
+}
+
+/// 允许或撤销某精确版本的兼容豁免（官方 `allow-version` / `revoke-version`）。
+///
+/// `package_version` 形如 `@scope/pkg@1.2.3`；`dsh_version` 为精确版本（含预发布后缀）。
+/// 允许时必须显式 `accept_risk=true`（对齐官方 `--accept-risk`，不做隐式放行）。
+pub fn set_version_exemption(
+    profile_name: &str,
+    package_version: &str,
+    dsh_version: &str,
+    allow: bool,
+    accept_risk: bool,
+) -> Result<String, PluginError> {
+    let package_version = package_version.trim();
+    let dsh_version = dsh_version.trim();
+    if package_version.is_empty() || !package_version.contains('@') {
+        return Err(PluginError::illegal("版本豁免需形如 <name@version>（如 pkg@1.2.3）"));
+    }
+    if dsh_version.is_empty() {
+        return Err(PluginError::illegal("版本豁免需要精确的 dsh 版本（--dsh-version）"));
+    }
+    if allow && !accept_risk {
+        return Err(PluginError::illegal(
+            "允许不兼容版本必须显式接受风险（acceptRisk）——官方要求 --accept-risk",
+        ));
+    }
+    let mut args = vec![
+        "plugin".to_string(),
+        "--profile".to_string(),
+        profile_name.to_string(),
+        if allow { "allow-version" } else { "revoke-version" }.to_string(),
+        package_version.to_string(),
+        "--dsh-version".to_string(),
+        dsh_version.to_string(),
+    ];
+    if allow {
+        args.push("--accept-risk".to_string());
+    }
+    let out = profile::run_dsh(&args, profile::MUTATION_TIMEOUT)?;
+    let stdout = crate::core::text::decode(&out.stdout);
+    let stderr = crate::core::text::decode(&out.stderr);
+    if !out.status.success() {
+        return Err(PluginError::illegal(format!(
+            "dsh plugin {} 失败（退出码 {}）：{}",
+            if allow { "allow-version" } else { "revoke-version" },
+            out.status.code().unwrap_or(-1),
+            stderr.trim()
+        )));
+    }
+    Ok(stdout.trim().to_string())
 }

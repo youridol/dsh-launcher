@@ -431,6 +431,40 @@ export function pluginRepair(pkg?: string): Promise<OpResult> {
   return invoke("plugin_repair", { package: pkg ?? null });
 }
 
+// ==================== 版本豁免（官方 dsh plugin allow/revoke/version-exemptions）====================
+//
+// 只做官方通道的薄转发：`version-exemptions` 读、`allow-version` 允许、`revoke-version` 撤销。
+// 结构为 `name@version -> 兼容记录` 的对象；无豁免时为 `{}`。
+
+/** 版本豁免映射（对应官方 `readProfileCompatibility().exemptions` 的 JSON 对象）。 */
+export type PluginVersionExemptions = Record<string, unknown>;
+
+/** 读取当前 profile 的版本豁免（只读）。 */
+export function pluginVersionExemptions(): Promise<PluginVersionExemptions> {
+  return invoke("plugin_version_exemptions");
+}
+
+/** 允许某精确版本（官方 `allow-version --accept-risk`）。 */
+export function pluginAllowVersion(
+  packageVersion: string,
+  dshVersion: string,
+  acceptRisk: boolean,
+): Promise<string> {
+  return invoke("plugin_allow_version", {
+    packageVersion,
+    dshVersion,
+    acceptRisk,
+  });
+}
+
+/** 撤销某精确版本豁免（官方 `revoke-version`）。 */
+export function pluginRevokeVersion(
+  packageVersion: string,
+  dshVersion: string,
+): Promise<string> {
+  return invoke("plugin_revoke_version", { packageVersion, dshVersion });
+}
+
 // ==================== 技能管理（ADR-0007） ====================
 //
 // 数据来源是**文件系统扫描**（官方 `skills/list` Remote 只读且不含路径，无法用于
@@ -449,6 +483,8 @@ export interface SkillEntry {
   description: string;
   /** frontmatter 的 whenToUse */
   whenToUse?: string | null;
+  /** 用户调用面是否允许（`user-invocable !== false`，官方 0.2.3-alpha.4 语义） */
+  userInvocable: boolean;
   /** 可用状态；`conflict` / `unreadable` 为只读，开关须禁用 */
   state: SkillState;
   /** 根标识：`user-dsh`（rank 400）/ `user-agents`（rank 500） */
@@ -518,6 +554,23 @@ export function skillSetEnabled(
   enabled: boolean,
 ): Promise<SkillToggleReport> {
   return invoke("skill_set_enabled", { path, name, enabled });
+}
+
+/** 技能调用面：`model` = disable-model-invocation，`user` = user-invocable */
+export type SkillInvocationScope = "model" | "user";
+
+/**
+ * 启用/停用技能的某个调用面（模型面 / 用户面）。
+ *
+ * 与 `skillSetEnabled` 相同的身份校验：`path` 与 `name` 不符即拒绝并提示刷新。
+ */
+export function skillSetInvocation(
+  path: string,
+  name: string,
+  scope: SkillInvocationScope,
+  enabled: boolean,
+): Promise<SkillToggleReport> {
+  return invoke("skill_set_invocation", { path, name, scope, enabled });
 }
 
 /** 删除技能（移入 `<root>/.trash/`，可恢复） */
@@ -718,6 +771,9 @@ export type McpTransport = "stdio" | "streamable-http";
 /** `list.reload`：由 profile 的 `patchReload` 决定 */
 export type McpReload = "live" | "requires-restart";
 
+/** MCP server 来源类型（对应 Rust McpSource，0.2.3-alpha.4 三形态） */
+export type McpSource = "manager-server" | "servers-map" | "legacy-client";
+
 /** 单个 MCP server 视图（对应 Rust McpServerView） */
 export interface McpServerView {
   serverName: string;
@@ -732,9 +788,13 @@ export interface McpServerView {
   /** 有效 disabled；null = `!!js` 表达式（只读，启动器拒绝覆盖） */
   disabled: boolean | null;
   marks: McpMark[];
+  /** 来源类型：manager-server（可完整管理）/ servers-map（设置页只读）/ legacy-client */
+  source: McpSource;
+  /** 是否由 dsh 设置页（`config.servers` 映射）管理——此类只读 */
+  managedBySettings: boolean;
 }
 
-/** MCP 前置（`@deepseek-ai/dsh-mcp-client` 可解析性） */
+/** MCP 前置（`@deepseek-ai/dsh-mcp-manager` 可解析性） */
 export interface McpPrereq {
   installed: boolean;
   package: string;

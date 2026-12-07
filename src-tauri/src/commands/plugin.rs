@@ -168,3 +168,55 @@ pub async fn plugin_repair(
     crate::core::events::emit_plugin_changed(&app);
     Ok(result)
 }
+
+// ==================== 版本豁免（官方 dsh plugin allow/revoke/version-exemptions）====================
+
+/// 读取当前 profile 的版本豁免（只读，官方 `version-exemptions`）。
+#[tauri::command]
+pub async fn plugin_version_exemptions() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || plugin::version_exemptions(MANAGED_PROFILE))
+        .await
+        .map_err(|e| format!("任务执行失败: {e}"))?
+        .map_err(|e: PluginError| e.ipc_message())
+}
+
+/// 允许某精确版本（官方 `allow-version --accept-risk`）。
+#[tauri::command]
+pub async fn plugin_allow_version(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    package_version: String,
+    dsh_version: String,
+    accept_risk: bool,
+) -> Result<String, String> {
+    let logger = Arc::clone(&state.logger);
+    let message = tauri::async_runtime::spawn_blocking(move || {
+        plugin::set_version_exemption(MANAGED_PROFILE, &package_version, &dsh_version, true, accept_risk)
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
+    .map_err(|e: PluginError| e.ipc_message())?;
+    logger.info(&format!("已允许版本豁免：{message}"));
+    crate::core::events::emit_plugin_changed(&app);
+    Ok(message)
+}
+
+/// 撤销某精确版本豁免（官方 `revoke-version`）。
+#[tauri::command]
+pub async fn plugin_revoke_version(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    package_version: String,
+    dsh_version: String,
+) -> Result<String, String> {
+    let logger = Arc::clone(&state.logger);
+    let message = tauri::async_runtime::spawn_blocking(move || {
+        plugin::set_version_exemption(MANAGED_PROFILE, &package_version, &dsh_version, false, false)
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
+    .map_err(|e: PluginError| e.ipc_message())?;
+    logger.info(&format!("已撤销版本豁免：{message}"));
+    crate::core::events::emit_plugin_changed(&app);
+    Ok(message)
+}

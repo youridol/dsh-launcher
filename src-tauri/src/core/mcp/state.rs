@@ -59,6 +59,18 @@ pub enum McpMark {
     Dangerous,
 }
 
+/// MCP server 的来源类型（0.2.3-alpha.4：manager/server 行、servers 映射、legacy client）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpSource {
+    /// `@deepseek-ai/dsh-mcp-manager/server` 独立行（可完整管理）
+    ManagerServer,
+    /// `@deepseek-ai/dsh-mcp-manager` 的 `config.servers` 映射（Settings 拥有，只读）
+    ServersMap,
+    /// 旧式 `@deepseek-ai/dsh-mcp-client` 独立行（兼容保留）
+    LegacyClient,
+}
+
 /// 单个 MCP server 的视图（CLI / IPC / UI 的唯一形状）
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +90,10 @@ pub struct McpServerView {
     /// 有效 disabled；`null` = `!!js` 表达式（只读）
     pub disabled: Option<bool>,
     pub marks: Vec<McpMark>,
+    /// 来源类型（三形态之一）
+    pub source: McpSource,
+    /// 是否由 dsh 设置页（`config.servers` 映射）管理——此类只读
+    pub managed_by_settings: bool,
 }
 
 /// transport 的序列化形态（cli / IPC 用官方字面量）
@@ -234,6 +250,7 @@ mod tests {
             section_owner: "C:\\Users\\u\\.dsh\\cordis.patch.yml".into(),
             disabled,
             config_raw: "  serverName: a\n  transport: stdio\n  command: a".into(),
+            kind: crate::core::plugin::dump::McpRowKind::ManagerServer,
         }
     }
 

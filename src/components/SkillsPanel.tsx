@@ -38,6 +38,7 @@ import {
   skillList,
   skillOpen,
   skillSetEnabled,
+  skillSetInvocation,
   skillSources,
   type SkillBatchImportReport,
   type SkillEntry,
@@ -179,6 +180,19 @@ export default function SkillsPanel() {
   async function toggle(skill: SkillEntry, enabled: boolean) {
     await run(`toggle:${skill.path}`, async () => {
       const report = await skillSetEnabled(skill.path, skill.name, enabled);
+      return report.changed ? "" : report.message;
+    });
+  }
+
+  /** 切换用户调用面（`user-invocable`），与模型面互不影响 */
+  async function toggleUser(skill: SkillEntry, enabled: boolean) {
+    await run(`toggle-user:${skill.path}`, async () => {
+      const report = await skillSetInvocation(
+        skill.path,
+        skill.name,
+        "user",
+        enabled,
+      );
       return report.changed ? "" : report.message;
     });
   }
@@ -762,20 +776,42 @@ export default function SkillsPanel() {
                   </Badge>
                 )}
                 <span className="flex-1" />
-                <Switch
-                  size="sm"
-                  checked={skill.state === "enabled"}
-                  disabled={!writable || busy !== null}
-                  onCheckedChange={(v) => toggle(skill, v === true)}
-                  aria-label={`${skill.name} 启用状态`}
+                <label
+                  className="flex items-center gap-1 text-[11px] text-muted-foreground"
                   title={
                     writable
                       ? skill.state === "enabled"
-                        ? "点击停用（模型不再调用；仍可 /名称 手动调用）"
-                        : "点击启用（重新进入模型目录）"
+                        ? "模型面：点击停用（模型不再调用；仍可 /名称 手动调用）"
+                        : "模型面：点击启用（重新进入模型目录）"
                       : "该技能状态不可安全改写，开关已禁用"
                   }
-                />
+                >
+                  <span>模型</span>
+                  <Switch
+                    size="sm"
+                    checked={skill.state === "enabled"}
+                    disabled={!writable || busy !== null}
+                    onCheckedChange={(v) => toggle(skill, v === true)}
+                    aria-label={`${skill.name} 模型可调用`}
+                  />
+                </label>
+                <label
+                  className="flex items-center gap-1 text-[11px] text-muted-foreground"
+                  title={
+                    writable
+                      ? "用户面（user-invocable）：关闭后不出现在用户命令目录"
+                      : "该技能状态不可安全改写，开关已禁用"
+                  }
+                >
+                  <span>用户</span>
+                  <Switch
+                    size="sm"
+                    checked={skill.userInvocable}
+                    disabled={!writable || busy !== null}
+                    onCheckedChange={(v) => toggleUser(skill, v === true)}
+                    aria-label={`${skill.name} 用户可调用`}
+                  />
+                </label>
                 <Button
                   variant="ghost"
                   size="sm"

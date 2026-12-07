@@ -216,11 +216,11 @@ pub fn parse(body: &str) -> Result<McpBlock, String> {
                     ));
                 }
                 if let Some(rest) = entry_trimmed.strip_prefix("name:") {
-                    // 官方包名（启动器渲染时固定写上；解析时只做形态校验）
+                    // 官方包名（启动器新写 `mcp-manager/server`；历史区块可能仍是 mcp-client，兼容读）
                     let name = unquote(strip_inline_comment(rest)).to_string();
-                    if name != MCP_CLIENT_PACKAGE {
+                    if name != MCP_SERVER_ROW_PACKAGE && name != MCP_CLIENT_PACKAGE {
                         return Err(format!(
-                            "mcp 区块声明 {row_id} 的 name 不是官方 MCP 插件（{name}）"
+                            "mcp 区块声明 {row_id} 的 name 不是官方 MCP 插件（{name}；应为 {MCP_SERVER_ROW_PACKAGE} 或 {MCP_CLIENT_PACKAGE}）"
                         ));
                     }
                     index += 1;
@@ -335,8 +335,21 @@ pub fn parse(body: &str) -> Result<McpBlock, String> {
     Ok(block)
 }
 
-/// 官方 MCP 插件包名（声明段的 `name:` 必须等于它）
+/// 官方 MCP 单 server 行包名（0.2.3-alpha.4 起，启动器新写声明一律用它）
+pub const MCP_SERVER_ROW_PACKAGE: &str = "@deepseek-ai/dsh-mcp-manager/server";
+/// 旧式 MCP 客户端包名（仅用于解析历史受管区块，兼容读）
 pub const MCP_CLIENT_PACKAGE: &str = "@deepseek-ai/dsh-mcp-client";
+
+/// `@deepseek-ai/dsh-mcp-manager` 行 `config.servers` 映射内的一条（只读虚拟 server）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServersEntry {
+    /// 映射键 = 官方 `serverName`
+    pub server_name: String,
+    /// 归一化后的条目 config 子树（已前置注入 `serverName` 供只读视图解析）
+    pub config_raw: String,
+    /// 由 `enabled: false` 推导的 disabled（`None` = 启用/未声明）
+    pub disabled: Option<bool>,
+}
 
 /// 从 config 子树原文里取一个**顶层标量**（只读视图；不做 YAML 反序列化）。
 ///
@@ -371,6 +384,270 @@ pub fn config_scalar(config_raw: &str, key: &str) -> Option<String> {
     None
 }
 
+/// 解析 manager 行 `config.servers` 映射（只读，不写回）。
+///
+/// 0.2.3-alpha.4 官方主通道：`@deepseek-ai/dsh-mcp-manager` 行的 `config.servers`
+/// 是一个 `serverName -> { transport, command, ... , enabled? }` 的块映射。启动器不接管
+/// 该通道（避免与独立 server 行产生命名空间冲突），只把它展开成只读虚拟 server 展示。
+///
+/// 约定与受限：只支持块映射形态（`servers:` 空值 + 缩进子键）；流式 `servers: {...}`
+/// 或无字面量时返回空（保守，不猜测）。条目 config 子树会**前置注入** `serverName`
+/// 供 `McpRow::server_name()` 解析；`enabled: false` 推导为 `disabled: Some(true)`。
+/// 把流式映射/序列的内层文本按**顶层逗号**切分（尊重 `{}`/`[]` 与引号、转义）。
+fn split_flow_top(inner: &str) -> Vec<String> {
+    let chars: Vec<char> = inner.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(chars[start..i].iter().collect());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(chars[start..].iter().collect());
+    out.into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 以**首个顶层冒号**切 `key: value`（尊重引号与嵌套括号）；无顶层冒号返回 None。
+fn split_first_colon(text: &str) -> Option<(String, String)> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut key = String::new();
+    let mut value = String::new();
+    let mut seen = false;
+    let mut iter = text.chars().peekable();
+    while let Some(c) = iter.next() {
+        if seen {
+            value.push(c);
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == '\\' {
+                if let Some(n) = iter.next() {
+                    key.push(n);
+                }
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            key.push(c);
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                key.push(c);
+            }
+            '{' | '[' => {
+                depth += 1;
+                key.push(c);
+            }
+            '}' | ']' => {
+                depth -= 1;
+                key.push(c);
+            }
+            ':' if depth == 0 => seen = true,
+            _ => key.push(c),
+        }
+    }
+    if seen {
+        Some((key.trim().to_string(), value.trim().to_string()))
+    } else {
+        None
+    }
+}
+
+/// 解析流式 `servers: { name: { transport: stdio, ... }, ... }` 为只读 `ServersEntry`。
+///
+/// 官方 Settings 写出的 `servers` 通常是块映射；但 patch 文本也可能用流式。此分支把每个
+/// 条目的流式内层 `k: v` 逐对还原为块行（`v` 原样保留，允许其自身仍是流式），并前置注入
+/// `serverName`。`enabled: false` → `disabled = Some(true)`。
+fn parse_servers_flow(inline: &str) -> Vec<ServersEntry> {
+    let body = inline
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(inline);
+    let mut out = Vec::new();
+    for item in split_flow_top(body) {
+        let Some((key, val)) = split_first_colon(&item) else {
+            continue;
+        };
+        let name = unquote(key.trim()).to_string();
+        if name.is_empty() || !val.trim().starts_with('{') {
+            continue;
+        }
+        let entry = val
+            .trim()
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(&val);
+        let mut lines: Vec<String> = Vec::new();
+        let mut disabled: Option<bool> = None;
+        for pair in split_flow_top(entry) {
+            let Some((k, v)) = split_first_colon(&pair) else {
+                continue;
+            };
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() || k == "serverName" {
+                continue;
+            }
+            if k == "enabled" && v == "false" {
+                disabled = Some(true);
+            }
+            lines.push(format!("  {k}: {v}"));
+        }
+        let mut config_raw = format!("  serverName: '{}'", name.replace('\'', "''"));
+        if !lines.is_empty() {
+            config_raw.push('\n');
+            config_raw.push_str(&lines.join("\n"));
+        }
+        out.push(ServersEntry {
+            server_name: name,
+            config_raw,
+            disabled,
+        });
+    }
+    out
+}
+
+pub fn parse_servers_map(config_raw: &str) -> Vec<ServersEntry> {
+    let lines: Vec<&str> = config_raw
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let Some(base) = lines
+        .iter()
+        .filter(|line| !is_blank_or_comment(line.trim_start()))
+        .map(|line| indent_of(line))
+        .next()
+    else {
+        return Vec::new();
+    };
+    // 定位顶层 `servers:` 键行（与首层字段同缩进）
+    let mut servers_idx: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if is_blank_or_comment(t) || indent_of(line) != base {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("servers:") {
+            let inline = rest.trim();
+            if inline.starts_with('{') {
+                // 流式映射 `servers: { name: {...}, ... }`（官方 Settings 编辑后由 dump 也可能产出）
+                return parse_servers_flow(inline);
+            }
+            if inline.is_empty() {
+                servers_idx = Some(i);
+            }
+            // 其它标量形态（如 `servers: []`）→ 无条目
+            break;
+        }
+    }
+    let Some(si) = servers_idx else {
+        return Vec::new();
+    };
+    let child_indent = base + 2;
+    let mut out: Vec<ServersEntry> = Vec::new();
+    let mut j = si + 1;
+    while j < lines.len() {
+        let line = lines[j];
+        let t = line.trim_start();
+        if t.starts_with("# == ") {
+            break;
+        }
+        if is_blank_or_comment(t) {
+            j += 1;
+            continue;
+        }
+        let ind = indent_of(line);
+        if ind < child_indent {
+            break;
+        }
+        if ind != child_indent {
+            j += 1;
+            continue;
+        }
+        // serverName 键行：`name:` 或 `name: {...}`
+        let Some(colon) = t.find(':') else {
+            j += 1;
+            continue;
+        };
+        let server_name = unquote(t[..colon].trim()).to_string();
+        let after = t[colon + 1..].trim();
+        if server_name.is_empty() {
+            j += 1;
+            continue;
+        }
+        // 收集条目子树（缩进 > child_indent）
+        let start = j + 1;
+        let mut k = start;
+        while k < lines.len() {
+            let lt = lines[k].trim_start();
+            if lt.starts_with("# == ") {
+                break;
+            }
+            if lt.is_empty() || lt.starts_with('#') {
+                k += 1;
+                continue;
+            }
+            if indent_of(lines[k]) > child_indent {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        if after.is_empty() {
+            let norm = normalize_config_raw(&lines[start..k].join("\n"));
+            let enabled = config_scalar(&norm, "enabled");
+            let disabled = match enabled.as_deref() {
+                Some("false") => Some(true),
+                _ => None,
+            };
+            let mut config_raw = format!("  serverName: '{}'", server_name.replace('\'', "''"));
+            if !norm.is_empty() {
+                config_raw.push('\n');
+                config_raw.push_str(&norm);
+            }
+            out.push(ServersEntry {
+                server_name,
+                config_raw,
+                disabled,
+            });
+        }
+        // `after` 非空 = 流式条目，保守跳过（不猜测字段）
+        j = k;
+    }
+    out
+}
+
 /// 渲染受管 MCP 区块体（不含 marker）。
 ///
 /// - 声明段按 `(serverName, rowId)` 字典序；定向段按 `rowId` 字典序（不变量 #4）；
@@ -402,7 +679,7 @@ pub fn render(block: &McpBlock, eol: &str) -> Result<String, String> {
             out.push_str(&format!("{DECLARE_INDENT}- id: {}{eol}", declare.row_id));
             out.push_str(&format!(
                 "{DECLARE_KEY_INDENT}name: {}{eol}",
-                managed::yaml_quote(MCP_CLIENT_PACKAGE)
+                managed::yaml_quote(MCP_SERVER_ROW_PACKAGE)
             ));
             out.push_str(&format!("{DECLARE_KEY_INDENT}config:{eol}"));
             for line in declare.config_raw.lines() {
@@ -848,5 +1125,44 @@ mod tests {
             Some("github")
         );
         assert_eq!(config_scalar("    serverName:\n", "serverName"), None);
+    }
+}
+
+
+#[cfg(test)]
+mod servers_flow_tests {
+    use super::*;
+
+    #[test]
+    fn 流式servers映射解析() {
+        let inline = "{ github: { transport: stdio, command: npx, args: [ -y, x ] }, internal: { transport: streamable-http, url: 'https://x/mcp', enabled: false } }";
+        let entries = parse_servers_flow(inline);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        let gh = entries.iter().find(|e| e.server_name == "github").unwrap();
+        assert!(gh.config_raw.contains("serverName: 'github'"), "{}", gh.config_raw);
+        assert!(gh.config_raw.contains("transport: stdio"), "{}", gh.config_raw);
+        assert!(gh.config_raw.contains("args: [ -y, x ]"), "{}", gh.config_raw);
+        assert_eq!(gh.disabled, None);
+        assert_eq!(config_scalar(&gh.config_raw, "serverName").as_deref(), Some("github"));
+        assert_eq!(config_scalar(&gh.config_raw, "transport").as_deref(), Some("stdio"));
+        let internal = entries.iter().find(|e| e.server_name == "internal").unwrap();
+        assert_eq!(internal.disabled, Some(true));
+        assert!(internal.config_raw.contains("url: 'https://x/mcp'"), "{}", internal.config_raw);
+        assert!(internal.config_raw.contains("enabled: false"), "{}", internal.config_raw);
+    }
+
+    #[test]
+    fn 空流式映射无条目() {
+        assert!(parse_servers_flow("{}").is_empty());
+        assert!(parse_servers_flow(" { } ").is_empty());
+    }
+
+    #[test]
+    fn 顶层逗号切分尊重引号与括号() {
+        let parts = split_flow_top("a: 1, b: { c: 2, d: [3, 4] }, e: 'x,y'");
+        assert_eq!(parts.len(), 3, "{parts:?}");
+        assert_eq!(parts[0], "a: 1");
+        assert!(parts[1].starts_with("b: {"));
+        assert_eq!(parts[2], "e: 'x,y'");
     }
 }

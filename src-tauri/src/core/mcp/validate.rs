@@ -131,6 +131,7 @@ mod tests {
             section_owner: owner.into(),
             disabled: None,
             config_raw: format!("  serverName: {server_name}\n  transport: stdio\n  command: x"),
+            kind: crate::core::plugin::dump::McpRowKind::ManagerServer,
         }
     }
 

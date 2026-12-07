@@ -66,6 +66,20 @@ function originLabel(origin: McpServerView["origin"]) {
   return origin === "managed" ? "受管声明" : "外部声明";
 }
 
+/** 来源类型中文标签（0.2.3-alpha.4 三形态） */
+function sourceLabel(source: McpServerView["source"]) {
+  switch (source) {
+    case "manager-server":
+      return "manager/server";
+    case "servers-map":
+      return "设置页 servers";
+    case "legacy-client":
+      return "legacy client";
+    default:
+      return String(source);
+  }
+}
+
 function markLabel(mark: McpMark) {
   switch (mark) {
     case "expression":
@@ -400,6 +414,7 @@ export default function McpPanel() {
         {servers.map((item) => {
           const canToggle =
             writable &&
+            !item.managedBySettings &&
             (item.state === "enabled" || item.state === "disabled") &&
             !item.marks.includes("expression");
           const isOpen = expanded[item.serverName] === true;
@@ -435,6 +450,7 @@ export default function McpPanel() {
                     {item.transport && (
                       <Badge variant="outline">{item.transport}</Badge>
                     )}
+                    <Badge variant="outline">{sourceLabel(item.source)}</Badge>
                     <Badge variant="outline">{originLabel(item.origin)}</Badge>
                     {item.marks.map((mark) => (
                       <Badge
@@ -454,17 +470,23 @@ export default function McpPanel() {
                     disabled={!canToggle || busy !== null}
                     onCheckedChange={(value) => toggle(item, value === true)}
                     title={
-                      canToggle
-                        ? "启用/禁用（只改定向行；dsh 热重载，无需重启）"
-                        : item.marks.includes("expression")
-                          ? "disabled 由 !!js 表达式控制，启动器拒绝覆盖"
-                          : "该状态不支持启停"
+                      item.managedBySettings
+                        ? "该 server 由 dsh 设置页（config.servers 映射）管理，此处只读"
+                        : canToggle
+                          ? "启用/禁用（只改定向行；dsh 热重载，无需重启）"
+                          : item.marks.includes("expression")
+                            ? "disabled 由 !!js 表达式控制，启动器拒绝覆盖"
+                            : "该状态不支持启停"
                     }
                   />
                   <Button
                     variant="ghost"
                     size="sm"
-                    disabled={busy !== null || item.state === "missing"}
+                    disabled={
+                      busy !== null ||
+                      item.state === "missing" ||
+                      item.managedBySettings
+                    }
                     onClick={() => setPendingRemove(item)}
                   >
                     删除
@@ -499,9 +521,11 @@ export default function McpPanel() {
                     </span>
                   </div>
                   <div>
-                    {item.origin === "managed"
-                      ? "受管声明：删除会同时移除声明与定向覆盖（服务器从合成树消失）"
-                      : "外部声明：删除只撤销启动器的定向覆盖，声明仍由上方来源层提供"}
+                    {item.managedBySettings
+                      ? "由 dsh 设置页管理（`@deepseek-ai/dsh-mcp-manager` 的 config.servers 映射）：启动器只读，不提供启停/删除，请在 dsh 设置页修改"
+                      : item.origin === "managed"
+                        ? "受管声明：删除会同时移除声明与定向覆盖（服务器从合成树消失）"
+                        : "外部声明：删除只撤销启动器的定向覆盖，声明仍由上方来源层提供"}
                   </div>
                 </div>
               )}

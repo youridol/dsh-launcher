@@ -20,6 +20,8 @@
 
 /// 规范键名（官方 kebab-case；写 camelCase 会让技能被官方丢弃）
 const KEY_DISABLE_MODEL_INVOCATION: &str = "disable-model-invocation";
+/// 规范键名：用户可调用（0.2.3-alpha.4 官方第二调用面；`user-invocable: false` 关闭用户面）
+const KEY_USER_INVOCABLE: &str = "user-invocable";
 
 /// 外科手术的具名失败原因。每个变体对应一个明确、可向用户解释的拒绝条件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,13 +37,27 @@ pub enum WriteError {
 }
 
 impl WriteError {
-    /// 面向用户的中文原因说明（用于 UI 与日志）
+    /// 面向用户的中文原因说明（用于 UI 与日志；默认按 `disable-model-invocation` 措辞）
     pub fn message(self) -> &'static str {
         match self {
             WriteError::NoFrontmatter => "文件缺少 YAML frontmatter（首行不是 ---）",
             WriteError::Unterminated => "frontmatter 未闭合（找不到结束的 ---）",
             WriteError::DuplicateKey => "frontmatter 中 disable-model-invocation 出现多次，无法确定修改哪一处",
             WriteError::NonPlainBoolean => "disable-model-invocation 的值不是裸 true/false，不猜测其含义",
+        }
+    }
+
+    /// 带具体键名的原因说明（`user-invocable` 等第二个键复用同一外科手术引擎）
+    pub fn message_for(self, key: &str) -> String {
+        match self {
+            WriteError::NoFrontmatter => "文件缺少 YAML frontmatter（首行不是 ---）".to_string(),
+            WriteError::Unterminated => "frontmatter 未闭合（找不到结束的 ---）".to_string(),
+            WriteError::DuplicateKey => {
+                format!("frontmatter 中 {key} 出现多次，无法确定修改哪一处")
+            }
+            WriteError::NonPlainBoolean => {
+                format!("{key} 的值不是裸 true/false，不猜测其含义")
+            }
         }
     }
 }
@@ -168,13 +184,13 @@ fn top_level_key_value(line: &str) -> Option<(&str, &str)> {
 }
 
 /// 统计 frontmatter 内目标键出现的行索引。
-fn find_key_lines(text: &str, front: &Front) -> Vec<usize> {
+fn find_key_lines(text: &str, front: &Front, target: &str) -> Vec<usize> {
     let mut hits = Vec::new();
     // 仅扫描 frontmatter 体内（跳过首行分隔符与闭合符本身）
     for idx in 1..front.closing {
         let line = &text[front.line_starts[idx]..front.line_ends[idx]];
         if let Some((key, _)) = top_level_key_value(line) {
-            if key == KEY_DISABLE_MODEL_INVOCATION {
+            if key == target {
                 hits.push(idx);
             }
         }
@@ -182,25 +198,38 @@ fn find_key_lines(text: &str, front: &Front) -> Vec<usize> {
     hits
 }
 
-/// 只读判定当前状态（宽容：列出用；不因单个坏技能而整体失败）
-pub fn disable_state(text: &str) -> DisableState {
+/// 只读判定某个布尔开关键的当前状态（宽容：列出用；不因单个坏技能而整体失败）。
+///
+/// `disabled_value` 是该键「关闭调用面」时的字面量：`disable-model-invocation` 为 `true`，
+/// `user-invocable` 为 `false`。键存在且等于 `disabled_value` → `Disabled`，否则 `Enabled`。
+pub fn flag_state(text: &str, target: &str, disabled_value: bool) -> DisableState {
     let Ok(front) = locate_front(text) else {
         return DisableState::Unreadable;
     };
-    let hits = find_key_lines(text, &front);
+    let hits = find_key_lines(text, &front, target);
     match hits.len() {
         0 => DisableState::Unset,
         1 => {
             let line = &text[front.line_starts[hits[0]]..front.line_ends[hits[0]]];
             match top_level_key_value(line).and_then(|(_, v)| parse_bare_bool(v)) {
-                Some(true) => DisableState::Disabled,
-                Some(false) => DisableState::Enabled,
+                Some(value) if value == disabled_value => DisableState::Disabled,
+                Some(_) => DisableState::Enabled,
                 // 非裸布尔（yes/1/"true"/空值/…）→ 冲突，只读
                 None => DisableState::Conflict,
             }
         }
         _ => DisableState::Conflict,
     }
+}
+
+/// `disable-model-invocation` 的只读状态（模型调用面）
+pub fn disable_state(text: &str) -> DisableState {
+    flag_state(text, KEY_DISABLE_MODEL_INVOCATION, true)
+}
+
+/// `user-invocable` 的只读状态（用户调用面；`false` = 关闭用户面）
+pub fn user_invocable_state(text: &str) -> DisableState {
+    flag_state(text, KEY_USER_INVOCABLE, false)
 }
 
 /// 该行行尾符的字节数（0 = 末行无行尾符）
@@ -234,16 +263,27 @@ fn line_ending_at(text: &str, front: &Front, idx: usize) -> &'static str {
     }
 }
 
-/// 外科手术核心：把 `disable-model-invocation` 设置为期望状态。
+/// 外科手术核心（通用）：把某个布尔开关键设置为「允许」或「关闭」。
 ///
-/// - `disable == true`（停用）：键不存在则**插入**于闭合 `---` 之前；已为 `true` → `Unchanged`；
-///   为 `false` → **原位替换**该行。
-/// - `disable == false`（启用）：键不存在或已为 `false` → `Unchanged`；为 `true` → **删除**该行。
+/// - `target`：键名（`disable-model-invocation` / `user-invocable`）；
+/// - `disabled_value`：该键「关闭」时的字面量（前者 `true`，后者 `false`）；
+/// - `enable`：期望「允许」为 `true`、「关闭」为 `false`。
+///
+/// 语义（两键共用，保证互不误伤）：
+/// - 允许且键缺失 → `Unchanged`（缺省即允许）；关闭且键缺失 → 插入 `<key>: <literal>`；
+/// - 现值已关闭：允许 → **删除该行**（回官方默认）；关闭 → `Unchanged`；
+/// - 现值显式允许：关闭 → **原位替换**为 `<key>: <literal>`；允许 → `Unchanged`。
 ///
 /// 除目标行外，**其余字节逐字节保留**。
-pub fn set_disable_model_invocation(text: &str, disable: bool) -> Result<Toggle, WriteError> {
+fn set_flag(
+    text: &str,
+    target: &str,
+    disabled_value: bool,
+    enable: bool,
+) -> Result<Toggle, WriteError> {
     let front = locate_front(text)?;
-    let hits = find_key_lines(text, &front);
+    let hits = find_key_lines(text, &front, target);
+    let literal = if disabled_value { "true" } else { "false" };
 
     // 键重复 → 一律拒绝（不猜该改哪一处）
     if hits.len() > 1 {
@@ -255,39 +295,38 @@ pub fn set_disable_model_invocation(text: &str, disable: bool) -> Result<Toggle,
         let current = top_level_key_value(line)
             .and_then(|(_, v)| parse_bare_bool(v))
             .ok_or(WriteError::NonPlainBoolean)?;
-        if current == disable {
-            return Ok(Toggle::Unchanged);
-        }
-        if disable {
-            // 原位替换为 `true`，保留原行尾符
-            let ending = line_ending_at(text, &front, idx);
-            let replacement = format!("{KEY_DISABLE_MODEL_INVOCATION}: true{ending}");
-            let mut out = String::with_capacity(text.len() + replacement.len());
+        let currently_blocked = current == disabled_value;
+        if enable {
+            if !currently_blocked {
+                // 已显式允许 → 已是目标状态，不抹掉用户写法
+                return Ok(Toggle::Unchanged);
+            }
+            // 现值关闭 → 整行删除（连同它自己的那一个行尾符），回到官方默认形态
+            let skip = line_ending_len_at(text, &front, idx);
+            let mut out = String::with_capacity(text.len());
             out.push_str(&text[..front.line_starts[idx]]);
-            out.push_str(&replacement);
-            out.push_str(&text[front.line_ends[idx] + ending.len()..]);
+            out.push_str(&text[front.line_ends[idx] + skip..]);
             return Ok(Toggle::Rewritten(out));
         }
-        // 启用且键为 `true` → **整行删除**（连同它自己的那一个行尾符）。
-        //
-        // ADR-0007 D7：启用 = 删除该键。理由是官方语义「缺省即允许」—— 留下
-        // `disable-model-invocation: false` 与删键语义相同，但删键可让「停用→启用」
-        // 精确回到原字节（不变量 2），也让从未动过的文件保持官方默认形态。
-        //
-        // 只跳过该行**自身**的行尾符，绝不多删后续空行（字节级精确）。
-        let skip = line_ending_len_at(text, &front, idx);
-        let mut out = String::with_capacity(text.len());
+        if currently_blocked {
+            return Ok(Toggle::Unchanged);
+        }
+        // 现值显式允许 → 原位替换为关闭字面量，保留原行尾符
+        let ending = line_ending_at(text, &front, idx);
+        let replacement = format!("{target}: {literal}{ending}");
+        let mut out = String::with_capacity(text.len() + replacement.len());
         out.push_str(&text[..front.line_starts[idx]]);
-        out.push_str(&text[front.line_ends[idx] + skip..]);
+        out.push_str(&replacement);
+        out.push_str(&text[front.line_ends[idx] + ending.len()..]);
         return Ok(Toggle::Rewritten(out));
     }
 
     // 键不存在
-    if !disable {
-        // 启用且无键 → 官方默认即允许，无需写盘
+    if enable {
+        // 允许且无键 → 官方默认即允许，无需写盘
         return Ok(Toggle::Unchanged);
     }
-    // 停用且无键 → 插入到闭合 `---` 行之前、第 0 列
+    // 关闭且无键 → 插入到闭合 `---` 行之前、第 0 列
     //
     // 插入点选择依据（ADR-0007 D8）：列 0 的行天然终结块标量（`>-`/`>`）与嵌套映射，
     // 因此插在闭合符之前绝不会落进任何标量体或映射体内。
@@ -295,11 +334,27 @@ pub fn set_disable_model_invocation(text: &str, disable: bool) -> Result<Toggle,
     let ending = line_ending_at(text, &front, front.closing);
     let mut out = String::with_capacity(text.len() + 40);
     out.push_str(&text[..closing_start]);
-    out.push_str(KEY_DISABLE_MODEL_INVOCATION);
-    out.push_str(": true");
+    out.push_str(target);
+    out.push_str(": ");
+    out.push_str(literal);
     out.push_str(ending);
     out.push_str(&text[closing_start..]);
     Ok(Toggle::Rewritten(out))
+}
+
+/// 把 `disable-model-invocation` 设置为期望状态（`disable == true` 关闭模型面）。
+///
+/// 除目标行外，**其余字节逐字节保留**。
+pub fn set_disable_model_invocation(text: &str, disable: bool) -> Result<Toggle, WriteError> {
+    set_flag(text, KEY_DISABLE_MODEL_INVOCATION, true, !disable)
+}
+
+/// 把 `user-invocable` 设置为期望状态（`enabled == true` 允许用户面 = 删除 `false` 或不动）。
+///
+/// 官方语义 `userInvocable = user-invocable !== false`；关闭用户面写 `user-invocable: false`，
+/// 开启则删除该键回到默认（不改动 `disable-model-invocation` 行）。
+pub fn set_user_invocable(text: &str, enabled: bool) -> Result<Toggle, WriteError> {
+    set_flag(text, KEY_USER_INVOCABLE, false, enabled)
 }
 
 #[cfg(test)]
@@ -576,5 +631,56 @@ mod tests {
             out,
             "---\nname: x\r\ndescription: y\ndisable-model-invocation: true\n---\n\nBody.\n"
         );
+    }
+}
+
+
+#[cfg(test)]
+mod user_invocable_tests {
+    use super::*;
+
+    fn crlf(fm: &str) -> String {
+        format!("---\r\n{fm}---\r\n\r\nBody.\r\n")
+    }
+
+    #[test]
+    fn 关闭用户面插入_false_且开启删回默认() {
+        let original = crlf("name: x\r\ndescription: y\r\n");
+        assert_eq!(user_invocable_state(&original), DisableState::Unset);
+        let Ok(Toggle::Rewritten(disabled)) = set_user_invocable(&original, false) else {
+            panic!("关闭用户面应重写");
+        };
+        assert!(disabled.contains("user-invocable: false\r\n---\r\n"), "{disabled}");
+        assert_eq!(user_invocable_state(&disabled), DisableState::Disabled);
+        // 再次关闭 → 幂等
+        assert_eq!(set_user_invocable(&disabled, false), Ok(Toggle::Unchanged));
+        // 开启 → 删除该键，逐字节回到原文件
+        let Ok(Toggle::Rewritten(reenabled)) = set_user_invocable(&disabled, true) else {
+            panic!("开启用户面应重写");
+        };
+        assert_eq!(reenabled, original);
+        assert_eq!(user_invocable_state(&reenabled), DisableState::Unset);
+    }
+
+    #[test]
+    fn 两个调用面互不误伤() {
+        // 只关用户面，不得触碰 disable-model-invocation
+        let text = crlf("name: x\r\nuser-invocable: false\r\n");
+        let Ok(Toggle::Rewritten(out)) = set_disable_model_invocation(&text, true) else {
+            panic!("关闭模型面应重写");
+        };
+        assert!(out.contains("user-invocable: false\r\n"), "{out}");
+        assert!(out.contains("disable-model-invocation: true\r\n"), "{out}");
+        // 模型面 true，用户面保持 false
+        assert_eq!(disable_state(&out), DisableState::Disabled);
+        assert_eq!(user_invocable_state(&out), DisableState::Disabled);
+    }
+
+    #[test]
+    fn 显式_true_时开启是幂等空操作() {
+        let text = crlf("name: x\r\nuser-invocable: true\r\n");
+        assert_eq!(user_invocable_state(&text), DisableState::Enabled);
+        assert_eq!(set_user_invocable(&text, true), Ok(Toggle::Unchanged));
+        // true 是允许的显式写法，不被抹掉
     }
 }

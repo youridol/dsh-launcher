@@ -34,5 +34,5 @@ pub use sharing::{
 };
 
 /// 管理侧的公开面（供 `commands/skill.rs` 使用）
-pub use manage::{DeleteReport, ToggleReport};
+pub use manage::{DeleteReport, InvocationScope, ToggleReport};
 pub use scan::{list, SkillEntry, SkillError, SkillList, SkillState, RootStatus};
