@@ -22,6 +22,10 @@ fn cfg_write_lock() -> std::sync::MutexGuard<'static, ()> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigView {
+    /// 当前生效的监听地址（配置为空时为自动检测结果）
+    pub host: String,
+    /// 是否使用自动检测（true 时前端保存空串，保持换网络自适应）
+    pub host_auto: bool,
     pub port: u16,
     pub npm_registry: String,
     pub github_mirror: String,
@@ -45,6 +49,8 @@ pub struct ConfigView {
 impl From<AppConfig> for ConfigView {
     fn from(c: AppConfig) -> Self {
         Self {
+            host: c.effective_host(),
+            host_auto: c.host_auto,
             port: c.port,
             npm_registry: c.npm_registry,
             github_mirror: c.github_mirror,
@@ -76,17 +82,32 @@ pub fn get_config(state: State<'_, crate::AppState>) -> ConfigView {
     ConfigView::from(config)
 }
 
-/// 保存端口
+/// 保存监听端点（地址 + 端口）
+///
+/// `host` 为空 = 恢复自动检测；非空必须是本机具体网卡地址。
+/// 地址与端口一次写入，避免两次保存之间出现半更新状态。
 #[tauri::command]
-pub fn set_port(state: State<'_, crate::AppState>, port: u16) -> Result<(), String> {
+pub fn set_endpoint(state: State<'_, crate::AppState>, host: String, port: u16) -> Result<(), String> {
     if !(1..=65535).contains(&port) {
         return Err(format!("端口 {port} 非法"));
     }
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']').to_string();
+    if !host.is_empty() {
+        crate::core::port::validate_host(&host)?;
+        if !crate::core::port::host_is_local(&host) {
+            return Err(format!("监听地址 {host} 不是本机网卡地址"));
+        }
+    }
     let _guard = cfg_write_lock();
     let mut cfg = AppConfig::load();
+    cfg.host = host;
     cfg.port = port;
     cfg.save()?;
-    state.logger.info(&format!("端口已改为 {}", cfg.port));
+    state.logger.info(&format!(
+        "监听端点已改为 {}:{}",
+        cfg.effective_host(),
+        cfg.port
+    ));
     Ok(())
 }
 

@@ -123,15 +123,28 @@ pub fn plan_for(
             }
             Ok(Some(latest)) => {
                 let current = installed_version.clone();
-                let actionable = current.as_deref() != Some(latest.as_str());
+                // 只允许升级，绝不降级：npm registry 的 `latest` 标签可能落后于
+                // 当前 dsh 运行时锁定的预发布版本（实测 0.2.3-alpha.4 profile 会被
+                // 0.2.1/0.0.1 的旧包覆盖）。同步的语义是“追新”，不是“回退”。
+                let actionable = match current.as_deref() {
+                    Some(cur) => {
+                        cur != latest && version_is_newer(&latest, cur)
+                    }
+                    None => true,
+                };
                 let reason = if actionable {
                     format!(
                         "{package}：{} → {}",
                         current.clone().unwrap_or_else(|| "未知".to_string()),
                         latest
                     )
-                } else {
+                } else if current.as_deref() == Some(latest.as_str()) {
                     format!("{package}：已是最新（{latest}）")
+                } else {
+                    format!(
+                        "{package}：registry 版本 {latest} 不高于本地 {}，跳过（防降级）",
+                        current.as_deref().unwrap_or("未知")
+                    )
                 };
                 base(
                     actionable,
@@ -206,6 +219,11 @@ fn short(value: &str) -> String {
     value.chars().take(10).collect()
 }
 
+/// `candidate` 是否比 `current` 新（semver；预发布按官方规则比较）。
+fn version_is_newer(candidate: &str, current: &str) -> bool {
+    crate::core::github::cmp_semver_desc(candidate, current) == std::cmp::Ordering::Less
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +268,14 @@ mod tests {
     fn test_short_commit() {
         assert_eq!(short("0123456789abcdef"), "0123456789");
         assert_eq!(short("abc"), "abc");
+    }
+
+    #[test]
+    fn test_version_is_newer_never_downgrades() {
+        assert!(version_is_newer("0.2.3-alpha.4", "0.2.1-alpha.4"));
+        assert!(!version_is_newer("0.2.1-alpha.4", "0.2.3-alpha.4"));
+        assert!(!version_is_newer("0.0.1-rc.1", "0.2.3-alpha.4"));
+        assert!(!version_is_newer("1.0.0", "1.0.0"));
+        assert!(version_is_newer("1.0.1", "1.0.0"));
     }
 }

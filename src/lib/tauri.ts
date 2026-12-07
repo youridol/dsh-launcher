@@ -175,6 +175,10 @@ export interface LogFile {
 
 /** 应用配置（对应 Rust ConfigView） */
 export interface AppConfig {
+  /** 当前生效的监听地址（配置为空时为自动检测结果） */
+  host: string;
+  /** 是否使用自动检测（true 时保存空串，保持换网络自适应） */
+  hostAuto: boolean;
   port: number;
   npmRegistry: string;
   githubMirror: string;
@@ -200,9 +204,9 @@ export function getConfig(): Promise<AppConfig> {
   return invoke("get_config");
 }
 
-/** 保存端口 */
-export function setPort(port: number): Promise<void> {
-  return invoke("set_port", { port });
+/** 保存监听端点（地址 + 端口）；host 传空串表示自动检测 */
+export function setEndpoint(host: string, port: number): Promise<void> {
+  return invoke("set_endpoint", { host, port });
 }
 
 /** 保存镜像源 */

@@ -6,6 +6,10 @@ fn test_default_port_is_3080() {
     let cfg = AppConfig::default();
     assert_eq!(cfg.port, 3080, "默认端口必须是 3080，当前是 {}", cfg.port);
     assert!((1..=65535).contains(&cfg.port), "端口必须在合法范围");
+    assert!(
+        cfg.host.is_empty(),
+        "默认监听地址必须留空（由 effective_host 自动检测，保证换机器可用）"
+    );
 }
 
 #[test]

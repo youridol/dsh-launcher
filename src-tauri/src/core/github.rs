@@ -141,6 +141,9 @@ pub fn github_installed() -> bool {
     dir.is_dir()
         && dir.join("package.json").exists()
         && dir.join("apps").is_dir()
+        // 构建产物完整性：仅有源码目录不算安装完成（clone 中途也会出现 apps/package.json）。
+        && dir.join("node_modules").is_dir()
+        && dir.join("apps/cli/src/bin.ts").is_file()
 }
 
 /// 查询 GitHub 可用版本（tags）

@@ -87,9 +87,11 @@ pub fn run(args: &[String]) -> i32 {
     // 指定的路径」）。先清掉指向已失效目录的自家 shim，仍有效的不碰。
     crate::core::github::remove_stale_github_shims(&logger);
     let process = Arc::new(ProcessManager::new(Arc::clone(&logger)));
-    let port = AppConfig::load().port;
-    if port != 0 && crate::core::port::is_port_in_use(port) {
-        process.adopt_running(port);
+    let cfg = AppConfig::load();
+    let host = cfg.effective_host();
+    let port = cfg.port;
+    if port != 0 && crate::core::port::probe(&host, port) == Some(true) {
+        process.adopt_running(&host, port);
     }
 
     let Some(group) = args.first() else {

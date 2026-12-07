@@ -1,7 +1,7 @@
 //! dsh 进程生命周期管理
 //!
 //! 语义（docs/DESIGN.md §4.3、ADR-0002）：
-//! - 启动：spawn `dsh web --port <p>`，CWD = dsh 官方默认（运行目录不干预）
+//! - 启动：spawn `dsh web --host <ip> --port <p>`，CWD = dsh 官方默认（运行目录不干预）
 //! - 停止：SIGTERM 优雅排空（Windows 用 taskkill /PID /T），等待 ≤10s，超时强杀；
 //!   强杀后清理 dsh 已知的进程级残留锁（如 task-board ledger）
 //! - 重启：停止后同配置重启
@@ -47,6 +47,8 @@ pub struct ProcessManager {
     status: Arc<Mutex<DshStatus>>,
     /// 当前实际端口
     port: Arc<Mutex<u16>>,
+    /// 当前实际监听地址（具体本机网卡 IP）
+    host: Arc<Mutex<String>>,
     /// 日志
     logger: Arc<Logger>,
     /// 是否正在停止（避免重复触发）
@@ -153,6 +155,7 @@ impl ProcessManager {
             web_url: Arc::new(Mutex::new(String::new())),
             status: Arc::new(Mutex::new(DshStatus::Stopped)),
             port: Arc::new(Mutex::new(0)),
+            host: Arc::new(Mutex::new(String::new())),
             logger,
             stopping: AtomicBool::new(false),
             starting_port_conflict_logged: AtomicBool::new(false),
@@ -172,6 +175,11 @@ impl ProcessManager {
     /// 当前实际端口
     pub fn current_port(&self) -> u16 {
         self.port.lock().map(|p| *p).unwrap_or(0)
+    }
+
+    /// 当前实际监听地址
+    pub fn current_host(&self) -> String {
+        self.host.lock().map(|h| h.clone()).unwrap_or_default()
     }
 
     /// dsh web 完整访问 URL（含 token；未捕获时为空）
@@ -200,7 +208,7 @@ impl ProcessManager {
     ///
     /// v0.9.1（启动未就绪 BUG 修复）：允许从 `Starting` 收养 —— 此前只认 `Stopped`，
     /// 使状态卡 `Starting` 时"外部手动启动的 dsh"永远无法被接管（与启动未就绪 BUG 叠加）。
-    pub fn adopt_running(&self, port: u16) -> bool {
+    pub fn adopt_running(&self, host: &str, port: u16) -> bool {
         // 当前状态允许被收养：Stopped（常规）或 Starting（收敛失败/冷启动期）
         let current = self.status();
         if !matches!(current, DshStatus::Stopped | DshStatus::Starting) {
@@ -222,6 +230,7 @@ impl ProcessManager {
         *st = DshStatus::Running;
         drop(st);
         *lock_or_recover(&self.port) = port;
+        *lock_or_recover(&self.host) = host.to_string();
         // pid 未知（外部进程），保持 0；停止时按端口查 PID
         //
         // v0.9.1（启动未就绪 BUG 修复）：缓存 URL **必须验证对当前监听者仍然有效**才能沿用。
@@ -257,7 +266,7 @@ impl ProcessManager {
         self.logger.log(
             LogSource::Launcher,
             LogLevel::Info,
-            &format!("检测到 dsh 已在运行（端口 {port}），恢复运行状态"),
+            &format!("检测到 dsh 已在运行（{host}:{port}），恢复运行状态"),
         );
         true
     }
@@ -302,25 +311,30 @@ impl ProcessManager {
     }
 
     /// 启动 dsh web（阻塞等待 spawn 结果）
-    pub fn start(&self, port: u16) -> Result<(), String> {
+    pub fn start(&self, host: &str, port: u16) -> Result<(), String> {
         // 生命周期操作互斥：避免并发双 start
         let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.start_locked(port)
+        self.start_locked(host, port)
     }
 
     /// 无锁版 start（调用方必须已持有 op_lock）
-    fn start_locked(&self, port: u16) -> Result<(), String> {
+    fn start_locked(&self, host: &str, port: u16) -> Result<(), String> {
         if matches!(
             self.status(),
             DshStatus::Running | DshStatus::Starting | DshStatus::Stopping
         ) {
             return Err("dsh 正在运行或切换中".to_string());
         }
-        if !port::validate_port(port) {
-            return Err(format!("端口 {port} 非法"));
-        }
+        let host = if host.trim().is_empty() {
+            port::detect_primary_ip()
+        } else {
+            host.trim().trim_start_matches('[').trim_end_matches(']').to_string()
+        };
+        port::check_bind(&host, port)?;
         if port::is_port_in_use(port) {
-            return Err(format!("端口 {port} 已被占用，请在设置中修改端口后重试"));
+            return Err(format!(
+                "端口 {port} 已被其他进程占用（监听在其他网卡地址），请修改端口后重试"
+            ));
         }
 
         // 启动命令决策（v0.4.3 重构，修复分发机器启动失败 "--profile <name> is required"）：
@@ -361,7 +375,17 @@ impl ProcessManager {
             return Err("dsh 安装目录缺失（GitHub shim 指向的目录已不存在或为空），请在版本管理中重新安装 dsh".to_string());
         }
         let mut cmd;
-        if dsh_in_path && !shim_owned {
+        if clone_ok {
+            // GitHub 安装目录完整 → 优先直接 node 启动（全局单版本语义：
+            // 只要 GitHub 通道存在，就不得被 PATH 中残留的 npm shim 抢占）。
+            let msg = if dsh_in_path {
+                "dsh 为本启动器 GitHub shim，改用直接 node 启动（避免 pnpm 嵌套）".to_string()
+            } else {
+                format!("PATH 中无 dsh，直接用安装目录启动: {}", github_dir.display())
+            };
+            self.logger.log(LogSource::Launcher, LogLevel::Info, &msg);
+            cmd = direct_node_cmd(&github_dir, &host, port);
+        } else if dsh_in_path && !shim_owned {
             // PATH 中 dsh 为真实 npm 全局包（resolve_dsh 已跳过损坏自家 shim）→
             // 用解析到的 shim 绝对路径启动。不能用 `cmd /C dsh`：PATH 首位可能是
             // 陈旧损坏 shim，会遮蔽 npm shim。
@@ -378,17 +402,15 @@ impl ProcessManager {
                 "PATH 中 dsh 为 npm 全局包，用 dsh web 启动",
             );
             let mut c = command::hidden_cmd(&shim_path);
-            c.args(["web", "--port", &port.to_string(), "--no-open"]);
+            c.args([
+                "web",
+                "--host",
+                &host,
+                "--port",
+                &port.to_string(),
+                "--no-open",
+            ]);
             cmd = c;
-        } else if clone_ok {
-            // GitHub 安装目录存在 → 直接 node 启动（PATH 中为本启动器 shim 或无 dsh 都走这里）
-            let msg = if dsh_in_path {
-                "dsh 为本启动器 GitHub shim，改用直接 node 启动（避免 pnpm 嵌套）".to_string()
-            } else {
-                format!("PATH 中无 dsh，直接用安装目录启动: {}", github_dir.display())
-            };
-            self.logger.log(LogSource::Launcher, LogLevel::Info, &msg);
-            cmd = direct_node_cmd(&github_dir, port);
         } else if shim_owned {
             // 自家 shim 指向的目录 package.json/apps 存在（resolve_dsh 判 OwnedShimOk），
             // 但缺少源码入口 apps/cli/src/bin.ts（半克隆/被破坏）→ 不能直接 node 启动，
@@ -461,11 +483,12 @@ impl ProcessManager {
         self.logger.log(
             LogSource::Launcher,
             LogLevel::Info,
-            &format!("dsh 已启动 (pid={}, port={})", child.id(), port),
+            &format!("dsh 已启动 (pid={}, endpoint={host}:{port})", child.id()),
         );
 
         *lock_or_recover(&self.pid) = child.id();
         *lock_or_recover(&self.port) = port;
+        *lock_or_recover(&self.host) = host.clone();
         *lock_or_recover(&self.status) = DshStatus::Starting;
         self.stopping.store(false, Ordering::SeqCst);
         // 新一轮启动：复位"端口冲突已告警"标志（见结构体字段注释）
@@ -490,7 +513,7 @@ impl ProcessManager {
         self.spawn_monitor(pid);
         // v0.2.7：启动探活线程——端口监听则置 Running；
         // 进程退出且端口未监听（启动即崩）→ 归因并隔离不兼容插件（ADR-0005 D12）
-        self.spawn_startup_probe(port, pid);
+        self.spawn_startup_probe(host, port, pid);
 
         Ok(())
     }
@@ -702,6 +725,7 @@ impl ProcessManager {
         // 生命周期操作互斥：避免与 start/stop 并发
         let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let port = self.current_port();
+        let host = self.current_host();
         // 先优雅停止旧进程；若旧进程已不在（如已被外部终止），stop 仍返回 Ok（幂等），
         // 继续用同一配置拉起新进程。仅当停止真正失败（taskkill 无法终止）时放弃重启，
         // 避免新旧进程端口冲突导致启动失败。
@@ -711,7 +735,7 @@ impl ProcessManager {
         if let Err(e) = stop_res {
             return Err(format!("停止旧进程失败，放弃重启: {e}"));
         }
-        self.start_locked(port)
+        self.start_locked(&host, port)
     }
 
     /// 启动探活线程：端口监听 → Running；进程退出且端口未开 → 自动修复插件后重试
@@ -720,7 +744,7 @@ impl ProcessManager {
     /// 归因**（ADR-0005 D12 语义不变）；它不再是"就绪"的唯一判据。此前它超时后
     /// 直接 return，导致状态永久卡 Starting（详见 `reconcile_once` 的 Starting 分支注释）。
     /// 现在超时仅记一条 info，收敛交由 `reconcile_once` 每 5 秒持续推进（无上限）。
-    fn spawn_startup_probe(&self, port: u16, pid: u32) {
+    fn spawn_startup_probe(&self, host: String, port: u16, pid: u32) {
         let logger = Arc::clone(&self.logger);
         let status_arc = Arc::clone(&self.status);
         let pid_arc = Arc::clone(&self.pid);
@@ -734,7 +758,7 @@ impl ProcessManager {
                     let p = lock_or_recover(&pid_arc);
                     *p != 0 && *p == pid
                 };
-                if port::probe(port) == Some(true) {
+                if port::probe(&host, port) == Some(true) {
                     // 端口监听 → 置 Running，但**先做启动健康审查**（v0.9.6 P0-1）：
                     // 端口就绪 ≠ 服务健康。dsh 在 boot 收尾（auditStartupEntries）时把
                     // "entries did not activate" 写到 stderr——本次启动有服务卡 pending
@@ -1050,12 +1074,13 @@ impl ProcessManager {
         if self.stopping.load(Ordering::SeqCst) {
             return;
         }
-        let (st, pid, port, cfg_port) = {
+        let (st, pid, port, host, cfg_host, cfg_port) = {
             let st = *lock_or_recover(&self.status);
             let pid = *lock_or_recover(&self.pid);
             let port = *lock_or_recover(&self.port);
-            let cfg_port = crate::core::config::AppConfig::load().port;
-            (st, pid, port, cfg_port)
+            let host = lock_or_recover(&self.host).clone();
+            let cfg = crate::core::config::AppConfig::load();
+            (st, pid, port, host, cfg.effective_host(), cfg.port)
         };
         match st {
             // v0.9.1（启动未就绪 BUG 修复）：**托管实例启动期的收敛兜底**。
@@ -1121,7 +1146,7 @@ impl ProcessManager {
             }
             // 收养实例（pid==0）：端口探活对账
             DshStatus::Running if pid == 0 && port != 0 => {
-                if !port::is_port_in_use(port) {
+                if port::probe(&host, port) != Some(true) {
                     self.logger.log(
                         LogSource::Launcher,
                         LogLevel::Info,
@@ -1146,10 +1171,10 @@ impl ProcessManager {
             DshStatus::Stopped
                 if pid == 0
                     && cfg_port != 0
-                    && port::is_port_in_use(cfg_port)
+                    && port::probe(&cfg_host, cfg_port) == Some(true)
                     && port_listener_looks_like_dsh(cfg_port) =>
             {
-                self.adopt_running(cfg_port);
+                self.adopt_running(&cfg_host, cfg_port);
             }
             _ => {}
         }
@@ -1402,7 +1427,7 @@ fn tail_output_file(
 /// 直接 node 启动：进程树浅（node 单进程 + 其子），stdout 实时，taskkill 干净。
 /// 返回已配好 stdout/stderr/stdin 的 Command（PATH 由调用方注入 node_dir）。
 #[cfg(windows)]
-fn direct_node_cmd(github_dir: &std::path::Path, port: u16) -> std::process::Command {
+fn direct_node_cmd(github_dir: &std::path::Path, host: &str, port: u16) -> std::process::Command {
     use crate::core::command;
     // 用绝对 node.exe（用户级 node_dir 或 PATH 中 node），避免 cmd 包装
     let mut node_exe = crate::core::toolchain::node_dir().join("node.exe");
@@ -1429,6 +1454,8 @@ fn direct_node_cmd(github_dir: &std::path::Path, port: u16) -> std::process::Com
         "tsx/esm",
         "apps/cli/src/bin.ts",
         "web",
+        "--host",
+        host,
         "--port",
         &port.to_string(),
         "--no-open",
@@ -1438,18 +1465,7 @@ fn direct_node_cmd(github_dir: &std::path::Path, port: u16) -> std::process::Com
 
 /// 从 dsh 输出行提取 web URL（形如 http://127.0.0.1:<port>/?token=xxx）
 fn extract_web_url(line: &str) -> Option<String> {
-    let start = line.find("http://127.0.0.1:")?;
-    let rest = &line[start..];
-    // 取到空白/控制符为止
-    let end = rest
-        .find(|c: char| c.is_whitespace())
-        .unwrap_or(rest.len());
-    let url = &rest[..end];
-    if url.contains("token=") {
-        Some(url.to_string())
-    } else {
-        None
-    }
+    crate::core::port::extract_http_url_with_token(line)
 }
 
 /// 扫描本次启动的 dsh stderr 落盘文件，构造「未激活条目」审查结果。

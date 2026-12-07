@@ -133,7 +133,8 @@ pub fn setup_tray(app: &AppHandle, process: Arc<ProcessManager>, logger: Arc<Log
                     let p = Arc::clone(&process);
                     let logger = Arc::clone(&logger_ev);
                     tauri::async_runtime::spawn(async move {
-                        if let Err(e) = p.start(AppConfig::load().port) {
+                        let cfg = AppConfig::load();
+                        if let Err(e) = p.start(&cfg.effective_host(), cfg.port) {
                             logger.log(
                                 LogSource::Launcher,
                                 LogLevel::Error,

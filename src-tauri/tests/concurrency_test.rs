@@ -54,7 +54,7 @@ fn 未运行时的stop是幂等的且不报错() {
 fn 非法端口被拒绝且不改变状态() {
     let pm = manager();
     for bad_port in [0u16] {
-        let err = pm.start(bad_port).expect_err("端口 0 必须被拒绝");
+        let err = pm.start("127.0.0.1", bad_port).expect_err("端口 0 必须被拒绝");
         assert!(
             err.contains("非法"),
             "拒绝原因应说明端口非法，实际：{err}"
@@ -77,7 +77,7 @@ fn 并发start只允许一个成功不得双进程() {
     let handles: Vec<_> = (0..8)
         .map(|_| {
             let pm = Arc::clone(&pm);
-            std::thread::spawn(move || pm.start(0))
+            std::thread::spawn(move || pm.start("127.0.0.1", 0))
         })
         .collect();
 

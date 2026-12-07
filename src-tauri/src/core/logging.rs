@@ -476,23 +476,12 @@ pub fn extract_latest_web_url() -> Option<String> {
 
 /// 从文本中提取最后出现的带 token 的 dsh web URL
 fn find_web_url_in_content(content: &str) -> Option<String> {
-    // 从后往前找 "dsh web: http://127.0.0.1:<port>/?token=" 行（最后出现的 URL）
+    // 从后往前找 "dsh web: http://<host>:<port>/?token=" 行（最后出现的 URL）
+    // 主机可能是任意本机网卡地址，统一走 core::port 的解析。
     content
         .lines()
         .rev()
-        .find_map(|line| {
-            let start = line.find("http://127.0.0.1:")?;
-            let rest = &line[start..];
-            let end = rest
-                .find(|c: char| c.is_whitespace() || c == '\r')
-                .unwrap_or(rest.len());
-            let url = &rest[..end];
-            if url.contains("token=") {
-                Some(url.to_string())
-            } else {
-                None
-            }
-        })
+        .find_map(crate::core::port::extract_http_url_with_token)
 }
 
 /// 文件切割：当前 <date>.log 超限时，将旧文件按 .log.1 → .log.2 → … 级联轮转
@@ -530,6 +519,11 @@ mod tests {
         assert_eq!(find_web_url_in_content(multi).as_deref(), Some("http://127.0.0.1:3080/?token=two"));
         // 无 token 不提取
         assert_eq!(find_web_url_in_content("listening on http://127.0.0.1:3080"), None);
+        let lan = "[10:00:03] [dsh] [INFO] dsh web: http://192.168.3.238:3080/?token=lan123\n";
+        assert_eq!(
+            find_web_url_in_content(lan).as_deref(),
+            Some("http://192.168.3.238:3080/?token=lan123")
+        );
         assert_eq!(find_web_url_in_content(""), None);
     }
 

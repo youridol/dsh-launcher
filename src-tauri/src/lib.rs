@@ -41,8 +41,10 @@ fn open_web_gui_window(app: &tauri::AppHandle) {
         let logger = app.state::<AppState>().logger.clone();
         let process: Arc<ProcessManager> = app.state::<AppState>().process.clone();
 
-        // 目标端口：配置端口（旧配置可能存 0，兜底 3080）
-        let cfg_port = crate::core::config::AppConfig::load().port;
+        // 目标端点：配置监听地址 + 端口（旧配置可能存 0，兜底 3080）
+        let cfg = crate::core::config::AppConfig::load();
+        let host = cfg.effective_host();
+        let cfg_port = cfg.port;
         let port = if crate::core::port::validate_port(cfg_port) { cfg_port } else { 3080 };
 
         // ① 等端口监听（dsh 冷启动 / 直接 node 预热需数秒）
@@ -53,7 +55,7 @@ fn open_web_gui_window(app: &tauri::AppHandle) {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut listening = false;
         while Instant::now() < deadline {
-            if crate::core::port::probe(port) == Some(true) {
+            if crate::core::port::probe(&host, port) == Some(true) {
                 listening = true;
                 process.reconcile_now();
                 break;
@@ -66,7 +68,9 @@ fn open_web_gui_window(app: &tauri::AppHandle) {
             logger.log(
                 crate::core::logging::LogSource::Launcher,
                 crate::core::logging::LogLevel::Warn,
-                &format!("打开 Web GUI：dsh 未监听端口 {port}（可能未启动），请在启动器中先启动 dsh"),
+                &format!(
+                    "打开 Web GUI：dsh 未监听 {host}:{port}（可能未启动），请在启动器中先启动 dsh"
+                ),
             );
             let app2 = app.clone();
             let app2_inner = app2.clone();
@@ -228,15 +232,16 @@ pub fn run() {
                 // v0.4.13（审计修复 2.2）：adopt_running 内部先校验监听进程是否形如
                 // dsh；端口被非 dsh 进程占用时返回 false 且仅落警告（不标记 Running）。
                 let cfg = crate::core::config::AppConfig::load();
-                if cfg.port != 0 && crate::core::port::is_port_in_use(cfg.port) {
-                    process.adopt_running(cfg.port);
+                let host = cfg.effective_host();
+                if cfg.port != 0 && crate::core::port::probe(&host, cfg.port) == Some(true) {
+                    process.adopt_running(&host, cfg.port);
                 }
                 // 自动启动开关（SettingsPanel）：启动器启动时若 dsh 未在运行则自动拉起；
                 // 启动成功且 autoOpenBrowser 开启 → 自动打开内嵌 Web GUI。
                 // 放后台线程延迟执行（不阻塞 setup / 主窗口首帧），完成后由端口探活确认就绪。
                 if cfg.auto_start_dsh
                     && cfg.port != 0
-                    && !crate::core::port::is_port_in_use(cfg.port)
+                    && crate::core::port::probe(&cfg.effective_host(), cfg.port) != Some(true)
                 {
                     let process = Arc::clone(&process);
                     let logger = Arc::clone(&logger);
@@ -247,8 +252,10 @@ pub fn run() {
                     std::thread::spawn(move || {
                         // 延迟 1.5s：等主窗口/托盘就绪后再启动，避免与启动期探测竞争
                         std::thread::sleep(std::time::Duration::from_millis(1500));
-                        let port = crate::core::config::AppConfig::load().port;
-                        if let Err(e) = process.start(port) {
+                        let cfg = crate::core::config::AppConfig::load();
+                        let host = cfg.effective_host();
+                        let port = cfg.port;
+                        if let Err(e) = process.start(&host, port) {
                             logger.log(
                                 crate::core::logging::LogSource::Launcher,
                                 crate::core::logging::LogLevel::Error,
@@ -259,7 +266,7 @@ pub fn run() {
                         logger.log(
                             crate::core::logging::LogSource::Launcher,
                             crate::core::logging::LogLevel::Info,
-                            &format!("自动启动 dsh（autoStartDsh），端口 {port}"),
+                            &format!("自动启动 dsh（autoStartDsh），{host}:{port}"),
                         );
                         if open_gui {
                             // 自动打开内嵌 Web GUI：open_web_gui_window 内部会
@@ -347,7 +354,7 @@ pub fn run() {
             commands::dsh::restart_dsh,
             commands::dsh::take_over_dsh,
             commands::config::get_config,
-            commands::config::set_port,
+            commands::config::set_endpoint,
             commands::config::set_mirrors,
             commands::config::set_github_token,
             commands::config::set_switches,

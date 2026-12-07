@@ -1,4 +1,4 @@
-// 状态卡片：dsh 运行状态 + 生命周期控制 + 端口配置 + Web GUI（整合）
+// 状态卡片：dsh 运行状态 + 生命周期控制 + 监听地址/端口配置 + Web GUI（整合）
 // v0.4.11：内嵌打开优化——dsh 未运行时自动拉起并等待就绪，期间弹进度小窗展示阶段。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRefreshOnEvent } from "@/hooks/useTauriEvent";
@@ -29,7 +29,7 @@ import {
   listenVersionChanged,
   probeWebReady,
   restartDsh,
-  setPort as savePort,
+  setEndpoint as saveEndpoint,
   startDsh,
   stopDsh,
   takeOverDsh,
@@ -69,8 +69,21 @@ const OPEN_STAGES = [
   "打开内嵌窗口…",
 ] as const;
 
+/** 监听地址校验：空=自动检测；非空需具体 IPv4 / IPv6 字面量（与 dsh --host 约束一致）。 */
+function isValidHost(value: string): boolean {
+  if (!value) return true;
+  const v = value.trim().replace(/^\[/, "").replace(/\]$/, "");
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) {
+    return v.split(".").every((part) => Number(part) <= 255);
+  }
+  return v.includes(":") && /^[0-9a-fA-F:.]+$/.test(v);
+}
+
 export default function StatusCard() {
   const [status, setStatus] = useState<Status>("stopped");
+  const [host, setHost] = useState("");
+  // 用户是否手动改过监听 IP：未改过时保存空串（自动检测），换网络/换机器不会绑死旧地址。
+  const [hostTouched, setHostTouched] = useState(false);
   const [port, setPort] = useState("3080");
   const [busy, setBusy] = useState(false);
   // Web GUI 打开中（等待 URL 期间禁用按钮防重复点击）
@@ -104,16 +117,18 @@ export default function StatusCard() {
 
   useEffect(() => {
     refresh();
-    // 读取配置端口（旧配置可能存了 0，兜底为 3080）
+    // 读取配置端点（host 为空时后端返回自动检测结果；旧配置端口 0 兜底 3080）
     getConfig()
       .then((c) => {
+        if (c.host) setHost(c.host);
+        setHostTouched(!c.hostAuto);
         const p = c.port;
         if (p >= 1 && p <= 65535) {
           setPort(p.toString());
         } else {
           // 端口非法（0/默认）→ 重置为默认 3080 并回写
           setPort("3080");
-          savePort(3080).catch(() => {});
+          saveEndpoint(c.hostAuto ? "" : c.host, 3080).catch(() => {});
         }
       })
       .catch((e) => console.error("读取配置失败", e));
@@ -146,17 +161,25 @@ export default function StatusCard() {
     // v0.5.1：点启动立即把状态置 starting（不再等轮询），提供即时状态反馈
     setStatus("starting");
     try {
-      // 先保存端口再启动
+      // 先保存端点再启动
+      const h = host.trim();
+      if (!isValidHost(h)) {
+        toast.error("监听地址不合法（需本机具体 IPv4 / IPv6 地址）");
+        setStatus("stopped");
+        return;
+      }
       const p = Number(port);
       if (!Number.isInteger(p) || p < 1 || p > 65535) {
         toast.error("端口不合法（1-65535）");
         setStatus("stopped");
         return;
       }
-      await savePort(p);
+      await saveEndpoint(hostTouched ? h : "", p);
       // v0.5.1：startDsh 内部等待端口就绪后返回，回来即置 running
       await startDsh();
       setStatus("running");
+      // host 为空时后端自动检测，回读一次让输入框显示实际生效地址
+      getConfig().then((c) => setHost(c.host)).catch(() => {});
       toast.success("dsh 已启动");
       // v0.5.1（产品优化）：启动成功后自动打开内嵌 Web GUI。
       // openWithGuide 内部：running 态会跳过重复启动，直接等端口就绪 →
@@ -189,14 +212,18 @@ export default function StatusCard() {
   async function handleRestart() {
     setBusy(true);
     try {
-      // v0.4.15（审计修复）：重启前先保存输入框端口 —— Rust restart 用当前生效端口
-      // （旧端口）重启，若不保存则 UI 显示新端口、实际重启到旧端口，产生误导。
+      // 重启前先保存输入框端点 —— Rust restart 用当前生效端点重启。
+      const h = host.trim();
+      if (!isValidHost(h)) {
+        toast.error("监听地址不合法（需本机具体 IPv4 / IPv6 地址）");
+        return;
+      }
       const p = Number(port);
       if (!Number.isInteger(p) || p < 1 || p > 65535) {
         toast.error("端口不合法（1-65535）");
         return;
       }
-      await savePort(p);
+      await saveEndpoint(hostTouched ? h : "", p);
       await restartDsh();
       toast.success("dsh 已重启");
     } catch (e) {
@@ -284,16 +311,22 @@ export default function StatusCard() {
         console.error("获取状态失败", e);
       }
       if (st === "stopped" || st === "error") {
-        // 自动拉起 dsh（端口取当前输入框配置；保存端口由 handleStart 语义一致）
+        // 自动拉起 dsh（端点取当前输入框配置；保存语义与 handleStart 一致）
         setStageIdx(1);
+        const h = host.trim();
+        if (!isValidHost(h)) {
+          setOpenErr("监听地址不合法（需本机具体 IPv4 / IPv6 地址），请先修正");
+          return;
+        }
         const p = Number(port);
         if (!Number.isInteger(p) || p < 1 || p > 65535) {
           setOpenErr("端口不合法（1-65535），请先在设置中修正");
           return;
         }
         try {
-          await savePort(p);
+          await saveEndpoint(hostTouched ? h : "", p);
           await startDsh();
+          getConfig().then((c) => setHost(c.host)).catch(() => {});
         } catch (e) {
           if (!alive()) return;
           setOpenErr(`启动 dsh 失败：${e}`);
@@ -531,6 +564,22 @@ export default function StatusCard() {
         {/* 布局：允许换行，窄宽侧栏下不溢出（仅布局属性） */}
         <div className="flex flex-wrap items-end gap-4">
           <div className="grid gap-1.5">
+            <Label htmlFor="host">监听 IP</Label>
+            <Input
+              id="host"
+              type="text"
+              value={host}
+              onChange={(e) => {
+                setHost(e.target.value);
+                setHostTouched(e.target.value.trim() !== "");
+              }}
+              placeholder="留空自动检测"
+              spellCheck={false}
+              className="w-36"
+              disabled={running}
+            />
+          </div>
+          <div className="grid gap-1.5">
             <Label htmlFor="port">启动端口</Label>
             <Input
               id="port"
@@ -574,7 +623,9 @@ export default function StatusCard() {
           <div className="flex flex-wrap items-center gap-2">
             <MonitorUp className="size-4 text-muted-foreground" />
             <span className="text-sm font-medium">Web GUI</span>
-            <Badge variant="outline">端口 {port}</Badge>
+            <Badge variant="outline">
+              {host || "自动检测"}:{port}
+            </Badge>
           </div>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" onClick={openWebGui} disabled={guiBusy} title={guiBusy ? "正在等待 dsh Web 就绪（获取访问地址）…" : undefined}>

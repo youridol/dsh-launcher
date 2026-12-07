@@ -1143,10 +1143,12 @@ fn restart_if_needed(
     let Some(process) = process else {
         return false;
     };
-    let port = crate::core::config::AppConfig::load().port;
-    match process.start(port) {
+    let cfg = crate::core::config::AppConfig::load();
+    let host = cfg.effective_host();
+    let port = cfg.port;
+    match process.start(&host, port) {
         Ok(()) => {
-            logger.info(&format!("插件变更后已重新启动 dsh（端口 {port}）"));
+            logger.info(&format!("插件变更后已重新启动 dsh（{host}:{port}）"));
             true
         }
         Err(e) => {
@@ -1267,7 +1269,8 @@ fn reload_if_started(process: Option<&Arc<ProcessManager>>, logger: &Arc<Logger>
     };
     match process.restart() {
         Ok(()) => logger.info(&format!(
-            "已重启 dsh 以对齐磁盘状态（端口 {}）",
+            "已重启 dsh 以对齐磁盘状态（{}:{}）",
+            process.current_host(),
             process.current_port()
         )),
         Err(e) => logger.warn(&format!("对齐重启 dsh 失败（请手动启动）: {e}")),

@@ -11,6 +11,15 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// dsh web 监听地址（本机具体网卡 IPv4 / IPv6 字面量；空 = 自动检测首选本机地址）
+    ///
+    /// 为什么默认留空而不是写死 192.168.3.238：分发到任何机器都能用。
+    /// 空值由 `effective_host()` 自动检测当前默认路由所在网卡地址；
+    /// 当前机器检测结果即 192.168.3.238。用户也可在状态卡中显式指定。
+    pub host: String,
+    /// 是否使用自动检测（派生值，不落盘；仅供配置视图使用）
+    #[serde(skip)]
+    pub host_auto: bool,
     /// dsh web 启动端口（用户自定义，默认 3080）
     pub port: u16,
     /// npm registry 镜像源（空 = 官方源）
@@ -49,6 +58,8 @@ impl Default for AppConfig {
     /// 默认配置：端口 3080（DEFAULT_PORT），其余字段取类型默认
     fn default() -> Self {
         Self {
+            host: String::new(),
+            host_auto: true,
             port: Self::DEFAULT_PORT,
             npm_registry: String::new(),
             github_mirror: String::new(),
@@ -70,6 +81,16 @@ impl Default for AppConfig {
 impl AppConfig {
     /// 默认端口
     pub const DEFAULT_PORT: u16 = 3080;
+
+    /// 当前生效的监听地址：显式配置优先，空值自动检测首选本机 IPv4。
+    pub fn effective_host(&self) -> String {
+        let configured = self.host.trim().trim_start_matches('[').trim_end_matches(']');
+        if configured.is_empty() {
+            crate::core::port::detect_primary_ip()
+        } else {
+            configured.to_string()
+        }
+    }
 
     /// 计算配置文件的默认路径
     pub fn config_path() -> PathBuf {
@@ -162,8 +183,11 @@ impl AppConfig {
                 }
             }
         }
-        match serde_json::from_value(v) {
-            Ok(config) => (config, issue),
+        match serde_json::from_value::<Self>(v) {
+            Ok(mut config) => {
+                config.host_auto = config.host.trim().is_empty();
+                (config, issue)
+            }
             Err(e) => (
                 Self::default(),
                 Some(LoadIssue::ParseFailed(e.to_string())),

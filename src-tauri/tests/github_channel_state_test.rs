@@ -59,10 +59,12 @@ impl Drop for Sandbox {
     }
 }
 
-/// 造出「已安装」的目录特征：`package.json` + `apps/` 目录
+/// 造出「已安装」的目录特征：`package.json` + `apps/cli/src/bin.ts` + `node_modules/`
 fn make_installed(dir: &Path) {
-    std::fs::create_dir_all(dir.join("apps")).unwrap();
+    std::fs::create_dir_all(dir.join("apps").join("cli").join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("node_modules")).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"deepseek-harness"}"#).unwrap();
+    std::fs::write(dir.join("apps").join("cli").join("src").join("bin.ts"), "// entry").unwrap();
 }
 
 #[test]
@@ -81,7 +83,7 @@ fn github_installed_判定随目录特征变化且可逆() {
     make_installed(&dir);
     assert!(
         github::github_installed(),
-        "含 package.json + apps/ 时必须判定为已安装：{}",
+        "含 package.json + apps/cli/src/bin.ts + node_modules/ 时必须判定为已安装：{}",
         dir.display()
     );
 

@@ -132,7 +132,7 @@ pub fn rgba_to_bgra_and_mask(rgba: &[u8], width: u32, height: u32) -> (Vec<u8>, 
     (bgra, and_mask)
 }
 
-/// 回环主机名判定（内嵌 Web GUI 只允许停在回环源）。
+/// 回环主机名判定。
 ///
 /// IPv6 的 `Url::host_str()` 会带方括号（`[::1]`），此处一并兼容。
 fn is_loopback_host(host: Option<&str>) -> bool {
@@ -145,16 +145,48 @@ fn is_loopback_host(host: Option<&str>) -> bool {
         || host.eq_ignore_ascii_case("::1")
 }
 
-/// 字符串 URL 是否为回环 http(s) 地址（供 IPC 入参校验；G1）。
+/// 字符串 URL 是否为回环 http(s) 地址。
 ///
-/// 安全性：内嵌 Web GUI 的 url 由前端传入，必须限定为回环源，避免
+/// 安全性：内嵌 Web GUI 的 url 由前端传入，必须限定为回环或配置监听地址，避免
 /// ① 前端/被注入脚本把后端当作任意 host 的 HTTP 客户端（SSRF）；
 /// ② 内嵌窗口被导航到任意外部站点。
+#[cfg(test)]
 pub(crate) fn url_is_loopback(url: &str) -> bool {
     match url.parse::<tauri::Url>() {
         Ok(parsed) => {
             matches!(parsed.scheme(), "http" | "https")
                 && is_loopback_host(parsed.host_str())
+        }
+        Err(_) => false,
+    }
+}
+
+/// 主机是否可信：回环，或启动器配置的监听地址（dsh Web UI 自身）。
+fn is_allowed_web_host(host: Option<&str>, configured_host: &str) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    if is_loopback_host(Some(host)) {
+        return true;
+    }
+    let normalized = host.trim_start_matches('[').trim_end_matches(']');
+    let configured = configured_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    !configured.is_empty() && normalized.eq_ignore_ascii_case(configured)
+}
+
+/// 字符串 URL 是否为允许的 dsh Web GUI http(s) 地址（回环或配置监听地址）。
+///
+/// 仅允许这两类来源，避免：① 前端把后端当任意 host 的 HTTP 客户端（SSRF）；
+/// ② 内嵌窗口被导航到任意外部站点。`configured_host` 来自启动器配置，
+/// 是 dsh 自身绑定并打印的地址。
+pub(crate) fn url_is_allowed_web_gui(url: &str, configured_host: &str) -> bool {
+    match url.parse::<tauri::Url>() {
+        Ok(parsed) => {
+            matches!(parsed.scheme(), "http" | "https")
+                && is_allowed_web_host(parsed.host_str(), configured_host)
         }
         Err(_) => false,
     }
@@ -175,7 +207,7 @@ pub(crate) fn url_is_loopback(url: &str) -> bool {
 /// - opener 插件注入的点击拦截脚本会把这类点击转成 `plugin:opener|open_url` IPC，
 ///   该 IPC 已由 capabilities/dsh-web-gui.json 对该窗口放行 → 系统默认浏览器打开外链；
 /// - 未经过 opener 脚本而到达 WebView2 原生 new-window 请求的（window.open / 部分
-///   新窗口型链接）：**回环源（dsh UI 自身，127.0.0.1/localhost/::1）→ Allow 进程内
+///   新窗口型链接）：**回环或配置监听地址（dsh UI 自身）→ Allow 进程内
 ///   放行**（否则 dsh UI 内部 window.open 的界面全被掐 → 白屏，见 v0.5.1 修复）；
 ///   非回环 http(s) 外链 → 系统默认浏览器打开 + Deny（不产生游离 WebView2 子窗口）。
 /// - 窗口内导航则全放行（本窗口仅作 dsh Web UI 的载体）。
@@ -184,6 +216,9 @@ pub(crate) fn create_embedded_web_gui_window(
     url: &str,
 ) -> Result<String, String> {
     use tauri::Manager as _;
+
+    // 允许的 Web GUI 主机：回环 + 当前配置的监听地址（dsh 绑定在该 IP 上）。
+    let configured_host = crate::core::config::AppConfig::load().effective_host();
 
     let parsed: tauri::Url = url
         .parse()
@@ -208,7 +243,7 @@ pub(crate) fn create_embedded_web_gui_window(
             )
             .title("deepseek-harness Web UI")
             .inner_size(1600.0, 900.0)
-            // 同窗口导航（G1，审计 SEC-01）：只放行回环源，防止带 `dsh-web-gui-*`
+            // 同窗口导航（G1，审计 SEC-01）：只放行回环或配置监听地址，防止带 `dsh-web-gui-*`
             // capability 的内嵌窗口被导航到任意外部站点（原实现恒返回 true，
             // 使「本窗口仅作 dsh Web UI 载体」的设计约定失效）。
             // 非回环 http(s) 外链 → 交系统默认浏览器打开并取消本次导航（与
@@ -216,13 +251,14 @@ pub(crate) fn create_embedded_web_gui_window(
             // 回调运行在 wry 独立线程，禁止阻塞 UI（仅同步判断 + 打开浏览器）。
             .on_navigation({
                 let app_nav = app.clone();
+                let allowed_host = configured_host.clone();
                 move |url| {
                     // 只拦截「非回环的 http(s) 外链」：这些才是真正会把窗口带离
                     // 受信源、且属于网络导航的情况。
                     // 非 http(s)（about: / data: / blob: 等）不是外部站点导航，
                     // 保持原「不拦截 dsh UI 内部行为」的语义，避免 UI 回归。
                     let is_http = matches!(url.scheme(), "http" | "https");
-                    if !is_http || is_loopback_host(url.host_str()) {
+                    if !is_http || is_allowed_web_host(url.host_str(), &allowed_host) {
                         return true;
                     }
                     if let Err(e) = tauri_plugin_opener::open_url(url.as_str(), None::<&str>) {
@@ -238,22 +274,16 @@ pub(crate) fn create_embedded_web_gui_window(
                 }
             });
             // 原生新窗口请求（window.open / 部分新窗口型链接）：
-            // - 目标为 dsh Web UI 自身回环源（127.0.0.1 / localhost）→ Allow，进程内放行。
+            // - 目标为 dsh Web UI 自身（回环或配置监听地址）→ Allow，进程内放行。
             //   （v0.5.1 修复：此前一律 Deny+系统浏览器会把 dsh UI 内部用 window.open
             //   打开的界面/面板全部掐掉 → 内嵌窗口白屏。0.4.14 前端 new WebviewWindow
             //   无此回调故正常，0.5.0 统一到 Rust builder 后回归暴露。）
             // - 其它 http(s) 外链 → 系统默认浏览器打开并 Deny（不让进程内长出游离子窗口）。
             // 回调运行在 wry 独立线程，禁止阻塞 UI（仅同步判断 + 打开浏览器）。
+            let allowed_host_new_window = configured_host.clone();
             b = b.on_new_window(move |url, _features| {
-                let is_loopback = url
-                    .host_str()
-                    .map(|h| {
-                        h.eq_ignore_ascii_case("127.0.0.1")
-                            || h.eq_ignore_ascii_case("localhost")
-                            || h.eq_ignore_ascii_case("::1")
-                    })
-                    .unwrap_or(false);
-                if is_loopback {
+                let is_internal = is_allowed_web_host(url.host_str(), &allowed_host_new_window);
+                if is_internal {
                     return tauri::webview::NewWindowResponse::Allow;
                 }
                 if let Err(e) = tauri_plugin_opener::open_url(url.as_str(), None::<&str>) {
@@ -366,9 +396,10 @@ fn unique_window_suffix() -> String {
 pub async fn create_web_gui_window(app: tauri::AppHandle, url: String) -> Result<String, String> {
     // G1（审计 SEC-02）：前端传入的 url 必须为回环 http(s)，否则拒绝——
     // 否则该命令可被用来把内嵌窗口指向任意站点。
-    if !url_is_loopback(&url) {
+    let configured_host = crate::core::config::AppConfig::load().effective_host();
+    if !url_is_allowed_web_gui(&url, &configured_host) {
         return Err(format!(
-            "非法地址（仅允许回环 127.0.0.1/localhost/::1 的 http(s) 地址）: {url}"
+            "非法地址（仅允许回环或当前监听地址 {configured_host} 的 http(s) 地址）: {url}"
         ));
     }
     // async command 在 async 运行时线程执行；窗口 API 要求主线程。
@@ -421,7 +452,8 @@ pub fn get_web_url(state: State<'_, AppState>) -> String {
 pub fn probe_web_ready(url: String) -> bool {
     // G1（审计 SEC-02）：仅允许探测回环 http(s) 地址，避免把后端当作
     // 任意 host:port 的 HTTP 客户端（SSRF）。
-    if !url_is_loopback(&url) {
+    let configured_host = crate::core::config::AppConfig::load().effective_host();
+    if !url_is_allowed_web_gui(&url, &configured_host) {
         return false;
     }
     crate::core::port::web_ready(&url, 2000)
@@ -477,11 +509,12 @@ pub fn create_desktop_shortcut(state: State<'_, AppState>) -> Result<String, Str
 #[tauri::command]
 pub async fn start_dsh(state: State<'_, AppState>) -> Result<String, String> {
     let cfg = crate::core::config::AppConfig::load();
+    let host = cfg.effective_host();
     let port = cfg.port;
     let process = std::sync::Arc::clone(&state.process);
     // spawn_blocking：不阻塞 async 运行时
     tauri::async_runtime::spawn_blocking(move || {
-        process.start(port)?;
+        process.start(&host, port)?;
         // 等待端口就绪（探活线程亦会置 Running；此处同步等待使命令返回即"已就绪"）。
         // v0.9.1（启动未就绪 BUG 修复）：一旦**观测到端口监听**就立即调用一次对账，
         // 把 Starting 推进为 Running —— 此前这里已明确探测到端口在监听，却只用它拼
@@ -492,7 +525,7 @@ pub async fn start_dsh(state: State<'_, AppState>) -> Result<String, String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut ready = false;
         while std::time::Instant::now() < deadline {
-            if crate::core::port::is_port_in_use(port) {
+            if crate::core::port::probe(&host, port) == Some(true) {
                 ready = true;
                 break;
             }
@@ -511,13 +544,13 @@ pub async fn start_dsh(state: State<'_, AppState>) -> Result<String, String> {
         }
         // 返回前二次确认状态（对账可能因端口被无关进程占用而拒绝置位）
         if process.status() == DshStatus::Running {
-            Ok::<_, String>(format!("dsh 已启动并就绪，端口 {port}"))
+            Ok::<_, String>(format!("dsh 已启动并就绪，{host}:{port}"))
         } else if ready {
             Ok::<_, String>(format!(
-                "dsh 已启动（端口 {port} 已被占用但监听者不是 dsh，请检查端口冲突）"
+                "dsh 已启动（{host}:{port} 已被占用但监听者不是 dsh，请检查地址/端口冲突）"
             ))
         } else {
-            Ok::<_, String>(format!("dsh 已启动（端口 {port} 等待就绪中…）"))
+            Ok::<_, String>(format!("dsh 已启动（{host}:{port} 等待就绪中…）"))
         }
     })
     .await
@@ -566,7 +599,8 @@ pub async fn take_over_dsh(state: State<'_, AppState>) -> Result<String, String>
         // 故返回消息也从它取，不假定配置端口（二者理论上有偏差时不得误导用户）。
         process.restart()?;
         Ok::<_, String>(format!(
-            "已接管并重新启动 dsh（端口 {}）",
+            "已接管并重新启动 dsh（{}:{}）",
+            process.current_host(),
             process.current_port()
         ))
     })
@@ -637,7 +671,7 @@ mod icon_pixel_tests {
 /// G1（审计 SEC-01/SEC-02）：内嵌 Web GUI 的 url 入参必须限定为回环 http(s)。
 #[cfg(test)]
 mod loopback_url_tests {
-    use super::{is_loopback_host, url_is_loopback};
+    use super::{is_loopback_host, url_is_allowed_web_gui, url_is_loopback};
 
     #[test]
     fn 回环地址被接受() {
@@ -675,5 +709,25 @@ mod loopback_url_tests {
         assert!(is_loopback_host(Some("LOCALHOST")));
         assert!(!is_loopback_host(Some("127.0.0.2")));
         assert!(!is_loopback_host(None));
+    }
+
+    #[test]
+    fn 配置监听地址被接受而其他外网地址被拒绝() {
+        let configured = "192.168.3.238";
+        assert!(url_is_allowed_web_gui(
+            "http://192.168.3.238:3080/?token=abc",
+            configured
+        ));
+        assert!(url_is_allowed_web_gui("http://127.0.0.1:3080/", configured));
+        assert!(!url_is_allowed_web_gui(
+            "http://192.168.3.239:3080/?token=abc",
+            configured
+        ));
+        assert!(!url_is_allowed_web_gui("https://evil.example/", configured));
+        // 配置为空时只允许回环（自动检测失败/尚未配置的保守兜底）
+        assert!(!url_is_allowed_web_gui(
+            "http://192.168.3.238:3080/",
+            ""
+        ));
     }
 }

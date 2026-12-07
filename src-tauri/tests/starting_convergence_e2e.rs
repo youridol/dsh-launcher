@@ -134,7 +134,7 @@ fn 冷启动超过八秒上限时状态仍收敛为运行中() {
 
     let started = Instant::now();
     process
-        .start(port)
+        .start("127.0.0.1", port)
         .expect("启动 dsh 失败（检查 node 与安装目录）");
     // RAII：此后任何断言失败/panic 都会停进程 + 删临时目录
     let _guard = TestGuard {
@@ -241,7 +241,7 @@ fn 收养外部实例不得复用陈旧_token() {
 
     let logger = Arc::new(Logger::init());
     let starter = Arc::new(ProcessManager::new(Arc::clone(&logger)));
-    starter.start(port).expect("启动 dsh 失败");
+    starter.start("127.0.0.1", port).expect("启动 dsh 失败");
     // RAII：任何断言失败/panic 都停进程 + 删临时目录（不残留、不污染）
     let _guard = TestGuard {
         process: Arc::clone(&starter),
@@ -272,7 +272,7 @@ fn 收养外部实例不得复用陈旧_token() {
     // 另起一个 ProcessManager 模拟"启动器重开"：它对上述实例只能收养
     let adopter = ProcessManager::new(Arc::clone(&logger));
     assert!(
-        adopter.adopt_running(port),
+        adopter.adopt_running("127.0.0.1", port),
         "监听者命令行形如 dsh，应被成功收养"
     );
     assert_eq!(adopter.status(), DshStatus::Running);
