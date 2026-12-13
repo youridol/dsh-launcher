@@ -27,7 +27,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 | IPC 封装 | `src/lib/tauri.ts` | 与 Rust 命令一一对应的类型化封装 |
 | 前端入口 | `src/main.tsx` 至 `src/App.tsx` | 界面渲染与交互 |
 
-当前规模（2026-12-13 取证）：Rust `src-tauri/src/` 53 文件 29301 行；前端 `src/` 35 文件 8929 行；`src-tauri/tests/` 27 文件 5559 行；Tauri 命令 60 个（`lib.rs` 的 `generate_handler!` 与 `src/lib/tauri.ts` 的 invoke 封装都是 60，实测相等）；事件 7 个：`log://line`（常量定义在 `core/logging.rs::LOG_EVENT`），`install://progress`、`version://changed`、`toolchain://changed`、`plugin://changed`、`skill://changed`、`mcp://changed`（常量在 `core/events.rs`）。
+数量不在此硬编码（数字必随改动腐烂，且本文件《零、取证纪律》第 4 条要求数字带取证时间点）：Tauri 命令的 Rust 注册（`lib.rs` 的 `generate_handler!`）与前端封装（`src/lib/tauri.ts` 的 `invoke`）必须同集合，由 `scripts/check-command-parity.mjs` 守护；前后端 DTO 字段集合由 `contract_types_test` 对账。事件常量单源在 `core/logging.rs::LOG_EVENT` 与 `core/events.rs` 的 `*_EVENT` 常量。需要当前文件/行数时现场用 `git ls-files` 与 `wc -l` 取。
 
 `core/plugin/` 子树分工是强制的：
 
@@ -78,6 +78,8 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 | 构建脚本类型检查 | `npx tsc -p tsconfig.node.json --noEmit` |
 | 前端构建 | `npm run build` |
 | 版本一致性门禁 | `node scripts/check-version-sync.mjs` |
+| 命令一致性门禁 | `node scripts/check-command-parity.mjs`（自检 `node scripts/check-command-parity.self-test.mjs`） |
+| 文档数字守卫 | `node scripts/check-doc-currency.mjs` |
 | 后端静态检查 | `cargo check --manifest-path src-tauri/Cargo.toml --all-targets` |
 | 后端单元测试 | `cargo test --manifest-path src-tauri/Cargo.toml --lib` |
 | 后端集成测试 | `cargo test --manifest-path src-tauri/Cargo.toml --test <名称>` |
@@ -94,10 +96,12 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 两个回归脚本都需要 Python playwright：
 
 - `verify-layout.py` 访问 `http://localhost:4173`，先 `npx vite preview --port 4173`；
-- `verify-toolchain-layout.py` 自起随机端口加载 `dist/?tc-fixture`，只需先 `npm run build`，输出 15 项几何断言；
+- `verify-toolchain-layout.py` 自起随机端口加载 `dist/?tc-fixture`，只需先 `npm run build`，输出几何断言（项数以实跑为准）；
 - `verify-csp.py` 自起随机端口静态服务加载 `dist/`，只需先 `npm run build`。
 
-两条分别输出 33 项 / 8 项断言，输出 UTF-8 中文；Windows 控制台乱码时设 `$env:PYTHONIOENCODING='utf-8'`。
+脚本输出 UTF-8 中文，断言项数以实跑为准；Windows 控制台乱码时设 `$env:PYTHONIOENCODING='utf-8'`。
+
+几何与 CSP 回归（自起随机端口、只依赖 `dist/`）已接入 `ci.yml` 门禁；`verify-layout.py`（固定 4173、依赖 preview 生命周期）放 `nightly.yml`（`continue-on-error`，不阻断 master）。
 
 `npm run tauri build` 在 release 下输出一条 `#[warn(linker_messages)]`（链接器报 `.dll.lib` / `.dll.exp`）：来自链接器，不是代码质量问题，`cargo check` 保持零警告。
 
@@ -135,7 +139,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 
 ## 四、代码风格
 
-技术栈：Rust（edition 2021、Tauri 2）；TypeScript、React 19、Tailwind CSS 4、shadcn/ui（base-nova，界面基元来自 `@base-ui/react`）。`Cargo.toml` 未声明 `rust-version`；本机实测 `rustc 1.100.1`。
+技术栈：Rust（edition 2021、Tauri 2）；TypeScript、React 19、Tailwind CSS 4、shadcn/ui（base-nova，界面基元来自 `@base-ui/react`）。`Cargo.toml` 未声明 `rust-version`；本机 `rustc` 版本以 `rustc --version` 现查。
 
 命名：identifier 一律保留英文原名，禁止翻译。Rust 下划线小写，TypeScript 小驼峰，组件大驼峰。`src-tauri/tests/` 下的 Rust 测试函数名可以用中文。
 
@@ -203,17 +207,17 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 - 禁止读写 `/tmp`。中间结果写入当前目录下已被 `.gitignore` 忽略的目录。
 - 禁止在代码、测试、日志、提交信息中写入密钥、令牌、证书与用户数据。日志正文保留 dsh web token 明文是已裁定的产品决策（ADR-0009 D5：用户需从日志面板复制完整带 token 地址在外部浏览器打开），与 GitHub PAT 的口径不同。**日志导出提供打码版**（`LogPanel.tsx::redactWebTokens`，把 `token=` 值替换为 `***`），供外发/上报使用；打码只作用于导出产物，不改屏幕展示与落盘。
 - `src-tauri/tests/fixtures/` 下的真实快照**入库前必须脱敏**：用户名替换为 `<user>`，确认只含环境变量名（如 `apiKeyEnv: CODEBUDDY_API_KEY`）不含密钥值，并用 `grep` 复核用户名出现次数为 0。
-- 依赖来源限定为官方 npm registry、GitHub 与官方发布地址。版本升级必须先通过兼容验证。2026-12-07 取证：`npm audit --omit=dev` 为 0 条，全量 19 条（8 moderate / 9 high / 2 critical）全在 devDependencies（vite / undici / zod 的传递依赖），不在发布产物内；升级须先过构建与回归。
+- 依赖来源限定为官方 npm registry、GitHub 与官方发布地址。版本升级必须先通过兼容验证：`npm audit --omit=dev` 须为 0 条（发布产物内无已知漏洞）；devDependencies 的告警不在发布产物内，升级仍须先过构建与回归（具体条数以 `npm audit` 现查为准）。
 
 ## 六、测试要求
 
-单元测试：`cargo test --lib`，当前 **301 项**通过（2026-12-13 实测）。
+单元测试：`cargo test --lib`（数量以运行结果为准，不在此硬编码）。
 
-集成测试共 **27 个文件 113 项**，其中 7 项带 `#[ignore]`（夜间跑），本地 `cargo test --tests` 实测 **106 项通过、0 失败**（2026-12-13 实测）。其中 **14 个文件在 CI 门禁内**：`config_default_test`、`tray_icon_test`、`concurrency_test`、`icon_window_test`、`path_inject_test`、`github_channel_state_test`、`version_sync_test`、`part_b_compliance_test`、`plugin_pipeline_test`、`mcp_pipeline_test`、`skill_write_pipeline_test`、`skill_import_pipeline_test`、`contract_types_test`、`install_cancel_test`（v0.9.20 新接入）。
+集成测试分三类：**CI 门禁**（离线 hermetic，完整清单以 `.github/workflows/ci.yml` 的集成测试步骤为唯一真相源，不再在此罗列）、**夜间 `#[ignore]` 网络/环境测试**（`.github/workflows/nightly.yml`）、**本地真机探针**（读 `DSH_LAUNCHER_E2E`，见下文）。文件与用例数量以 `cargo test --tests` 运行结果为准，不硬编码。
 
-两条锁关键路径的测试：`install_cancel_test`（3 项）用**真实进程**锁住「置位后进程树被杀、返回 cancelled」；`path_inject_test`（6 项）锁住「内置 Node 副本必须注入子进程 PATH 并排在最前」与反向哨兵「没内置副本不得改写 PATH」。
+两条锁关键路径的测试：`install_cancel_test` 用**真实进程**锁住「置位后进程树被杀、返回 cancelled」；`path_inject_test` 锁住「内置 Node 副本必须注入子进程 PATH 并排在最前」与反向哨兵「没内置副本不得改写 PATH」。
 
-**4 个未接入任何流水线（已知缺口）**：`startup_inactive_entries_test`、`hmr_reload_test`、`plugin_unaddressable_disable_test`、`runtime_align_test`。`ci.yml` 与 `nightly.yml` 均无引用，只在本地手工跑。这 4 个恰是锁最近几版行为的关键测试，接线属待办。
+**4 个历史离线回归已接入 CI 门禁**：`startup_inactive_entries_test`、`hmr_reload_test`、`plugin_unaddressable_disable_test`、`runtime_align_test`（纯 fixtures/纯函数，无网络；此前只在本地手工跑，现随每次 push 运行，见 `.github/workflows/ci.yml`）。
 
 其中三个用**真实快照锁行为**，改对应逻辑时必须同步看：
 
@@ -240,7 +244,7 @@ $env:DSH_LAUNCHER_E2E=1; cargo test --manifest-path src-tauri/Cargo.toml --test 
 
 测试失败处理：先复现并定位根因，没有证据不允许改代码。修复前按 `[问题定位]`、`[关键日志证据]`、`[解决方案设计]` 三段写预案；修复后按复现步骤回归验证，回复附验证结果。禁止 mock、伪造数据或仅为让测试通过的处理方式。
 
-**验证基线（v0.9.24，2026-12-13 实测）**：两个 tsc 检查退出码 0；`npm run build` 成功；版本一致性六处 `0.9.24`；`cargo check --all-targets` 零错误（仅 `mcp_pipeline_test` 一条既有命名警告）；301 项单元测试 + 27 个集成测试文件（执行 106 项）全部通过；新增 `runtime_align_test` 12 项（含「双边一致但运行时不一致必失败」反向哨兵）；工具链面板几何回归 15/15、CSP 回归 8/8（本轮重跑通过）；布局回归本轮未重跑；`npm run tauri build` 产出 `dsh-launcher_0.9.24_x64-setup.exe`。
+**验证基线**：发布前必须依次通过两个 tsc 检查、`npm run build`、版本一致性门禁、`cargo check --all-targets` 零错误、`cargo test --lib` 与全部 CI 集成测试、几何/CSP/布局回归、`npm run tauri build`。具体数量与产出版本以本次现跑结果为准，不在此硬编码（历史快照会腐烂）。
 
 ## 七、常见任务
 
@@ -278,37 +282,6 @@ $env:DSH_LAUNCHER_E2E=1; cargo test --manifest-path src-tauri/Cargo.toml --test 
 - 禁止把计数当唯一防线：旧实现的「终身累计 3 次」会让同一持久性故障白跑满 3 次，且满额后任何**无关的**单条 pending 也永不重启。
 - 未能读取 stderr 明细时不得重启（避免无依据地反复重启），只记警告。
 
-## 八、本轮总结（2026-12-07）
+## 八、历史与经验
 
-- 本轮目标：状态卡增加监听 IP 输入框（默认 `192.168.3.238:3080`），并以 GitHub 通道接管本机 3080 实例。
-- 已完成：`AppConfig.host` + `host_auto`、全链路 `--host`、按地址探活、URL 捕获、内嵌窗口白名单、`set_endpoint` IPC、状态卡 UI；upstream 同步防降级；GitHub 通道 `dsh-v0.2.3-alpha.4` 源码构建完成；0.9.15 安装包/便携包生成并视觉验收；3080 实例已迁移到 dsh-launcher 托管的 GitHub 通道（PID 3352，父进程 dsh-launcher.exe，HTTP 303）。
-- 决策与理由：默认 host 留空并自动检测，避免分发到其他机器或换网络后绑定失效；dsh 官方只接受具体本机 IP，因此前端/后端双层校验；同步只升不降，避免 registry 旧 latest 覆盖预发布 profile。
-- 踩坑与纠正：首次启动新启动器时自动同步把 profile 四个包降级，已恢复并关闭本机 `auto_sync_plugins`；`is_port_in_use` 在 Windows 上不能只靠 `0.0.0.0` bind 判断，已改为先探回环与主地址；GitHub `github_installed` 原只看 `package.json + apps/`，已加 `node_modules + bin.ts`。
-- 遗留：迁移详情见 `docs/MIGRATION-2026-12-07.md`；dsh 启动仍报告 3 个既有 profile 未激活条目（`dsh-superagent` 的 `//?/` stateDir EISDIR、缺失 `Y:\rea\scripts\rea.mjs`），不属于 launcher 迁移链路；布局/CSP 回归本轮未重跑，端到端脚本未执行。
-- 全部轮次的现象、根因、纠正与防复发规则：`docs/LESSONS-2026-12-07.md`。
-
-### 本轮总结（2026-12-07，托盘图标放大两号）
-
-- 目标：把系统托盘图标视觉放大两号，且保持清晰。
-- 结论：托盘槽位由 Windows 系统指标固定，改不了槽位大小，只能提高图形在画布里的占比。
-- 变更：新增 `scripts/generate-tray-icon.py`（从 `ico.png` 裁出方块本体、剔除外侧淡阴影、LANCZOS 缩到 30px、留 1px 边距）生成 `src-tauri/icons/tray.png`；`core/tray.rs` 托盘图标改嵌入 `tray.png`；`tests/tray_icon_test.rs` 改测新文件并新增反向哨兵 `test_tray_icon_fills_canvas`（图形横向占比须 ≥90%）。bundle 图标构图不变。
-- 决策与理由：不覆盖 `32x32.png`，避免安装包图标构图跟着变；托盘单独一份图，职责清晰。
-- 验证：`tray_icon_test` 3 项通过；`cargo test --tests` 全绿（253 单元 + 16 文件 82 项离线）；两个 tsc 退出码 0；`npm run tauri build` 成功。实机启动 `target/release/dsh-launcher.exe` 截图对比：托盘白方块直径约 13px→18px，鲸鱼同步变大，边缘仍锐利；主窗口与内嵌窗口图标未受影响。
-- 踩坑与纠正：新 exe 路径默认落在托盘溢出区，需在「显示隐藏的图标」里查看，不是图标没生成。
-- 遗留：无。`CHANGELOG.md` 的 `0.9.16` 条目由远端自动版本迭代提交补齐，`0.9.17` 条目已就位。
-
-### 本轮总结（2026-12-12，修四个 BUG → v0.9.20）
-
-- 目标：GitHub 通道取不到版本、安装无法中断、无法清空 GitHub Token、装不上 0.3.0-alpha.1。
-- 根因（实测）：① `config.json` 的 `github_token` 是 30284 字符、无 `dpapi1:` 前缀的裸 DPAPI 十六进制，旧实现当明文塞进 git 认证头 → `invalid credentials` / `431`；② 安装流程没有取消令牌，界面按钮只在内存里「假停」；③ 设置面板用 `set_github_token("")` 表达删除，语义与「不修改」冲突，没有独立清空入口；④ 0.3.0-alpha.1 要求 Node `^24.22.3 || >=26.13.1`，本机 24.12.0 只得到 `EBADENGINE` 警告，且 npm 通道装完不收敛 profile。
-- 变更：`core::config::diagnose_token` / `looks_like_legacy_dpapi_hex`（裸密文先解密，解不开置空）；`core::github::git_auth_header_for` 改 GitHub 只认的 `basic` + `x-access-token` base64，认证被拒自动匿名重试一次；新增 `core::install_task`（全局单槽位 + 取消令牌 + RAII）与 `core::stream` / `core::command` 取消通道，新增 IPC `cancel_install`、进度阶段 `cancelled`、版本面板「中断安装」按钮；新增 IPC `clear_github_token` 与设置面板两步确认；新增 `core::runtime_install`（Node 引擎闸门 / 官方包对齐 / 收敛 / 校验）与 `AppConfig.node_version` + `set_node_version`。
-- 验证：见下方 v0.9.21 验证基线（两版改动一起回归）。
-- 遗留：中断 npm 安装会留半装全局包（npm 自身限制，已在 CHANGELOG 记为已知限制）；工具链下载本身不支持取消（只有 dsh 安装与 npm/git 长任务接了令牌）。
-
-### 本轮总结（2026-12-13，修「无法卸载 Node / 无法升级 Node 版本」→ v0.9.21）
-
-- 现象：工具链里点「卸载」没反应；把 Node 版本改成 24.22.3 也没有升级入口。
-- 根因（实测日志 `卸载 Node 前… / 用户 PATH 中无该 Node 目录 / Node 目录不存在，跳过删除`）：① 真实 Node 在 `D:\Program Files\nodejs`（外部安装），启动器目录 `%LOCALAPPDATA%\dsh-launcher\toolchain\node` 不存在，旧实现无条件删空目录并报成功；② 前端只在 `state !== "present"` 时给安装按钮，Node 已就绪就没有升级入口；③ `pathutil::node_dir_injection` 在「系统 PATH 已有 node」时不注入，装了内置副本也永远解析到旧版本。
-- 变更：`core::toolchain` 增 `NodeOwner` / `node_owner` / `plan_uninstall_node` / `choose_node_exe` / `effective_node_exe` / `effective_node_version`（内置副本优先）；`uninstall_node` 对外部安装**明确拒绝**并给两条做法，拒绝发生在停 dsh 之前；`node_dir_injection` 有内置副本即前缀注入；引擎闸门改用 `effective_node_version`；`ToolchainItem` 增 `managed` / `path`，前端显示「启动器安装 / 外部安装」且已就绪也提供「重装/升级」。
-- 验证：`cargo test --lib` 288 项；`cargo test --tests` 26 个集成文件全部通过；路径注入回归改为双向锁（必须注入 + 没内置副本不得改写 PATH）。
-- 遗留：**未视觉验证**——点「卸载」看到拒绝文案、点「重装/升级」真的下载并让内置 Node 生效；理由与本机限制见下方交付说明。
+逐轮变更与产物见 `CHANGELOG.md`；3080 实例迁移详见 `docs/MIGRATION-2026-12-07.md`；踩坑、根因与防复发规则见 `docs/LESSONS-2026-12-07.md`。本节不再复制这些内容（避免双源漂移）。

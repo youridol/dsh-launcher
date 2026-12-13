@@ -21,7 +21,7 @@
 | 桌面 | Tauri 2（WebView2） | 窗口、托盘、系统集成 |
 | 分发 | NSIS 安装包 + 便携 zip | Windows 两种形态 |
 
-规模（2026-12-07 取证）：Rust 50 文件 23324 行；前端 31 文件 6214 行；测试 25 文件 4681 行；Tauri 命令 49 个；事件 7 个。
+规模不在此硬编码（数字会腐烂）：Tauri 命令的 Rust 注册与前端封装必须同集合（`scripts/check-command-parity.mjs` 守护）；文件与行数现查 `git ls-files` 与 `wc -l`。事件常量单源在 `core/events.rs` 与 `core/logging.rs::LOG_EVENT`。
 
 ## 3. 模块划分（与 `src-tauri/src/` 实际结构一致）
 
@@ -30,7 +30,7 @@ src-tauri/src/
 ├── main.rs               # 二进制入口：判定 CLI 模式，否则进 GUI
 ├── lib.rs                # 应用装配：状态注册、托盘、事件、invoke_handler、panic hook
 ├── cli.rs                # 无 GUI CLI（plugin / skill / mcp），与 GUI 共用同一 core
-├── commands/             # Tauri IPC 薄壳（只做 spawn_blocking + 事件广播），共 58 条命令
+├── commands/             # Tauri IPC 薄壳（只做 spawn_blocking + 事件广播）；命令数由 check-command-parity 守护，不写死
 │   ├── dsh.rs            #   get_status / is_dsh_managed / get_web_url / probe_web_ready /
 │   │                     #   create_desktop_shortcut / create_web_gui_window / start|stop|restart|take_over
 │   ├── config.rs         #   监听地址 / 端口 / 镜像源 / 开关 / GitHub Token / 外部编辑器
@@ -167,7 +167,7 @@ src-tauri/src/
 
 ## 6. 版本策略（ADR-0004）
 
-- 启动器版本独立于 dsh，从 `0.1.0` 起，**0.0.1 递进、0.1.9→0.2.0 十进一**（非语义化版本）。当前 `0.9.15`。
+- 启动器版本独立于 dsh，从 `0.1.0` 起，**0.0.1 递进、0.1.9→0.2.0 十进一**（非语义化版本）。当前版本以 `package.json` 与版本一致性门禁为准（现查）。
 - **五文件六落点**：`package.json` + `package-lock.json`（顶层与 `packages[""]`）+ `src-tauri/Cargo.toml` + `src-tauri/tauri.conf.json` + `src-tauri/Cargo.lock`。唯一入口 `scripts/bump-version.mjs`；一致性由 `scripts/check-version-sync.mjs`（CI 门禁）与 `tests/version_sync_test.rs` 双重守护（两套独立实现）。
 - `CHANGELOG.md` 顶部插中文条目，标题 `## [X.Y.Z] - YYYY-MM-DD`（不带 `v`）。
 
@@ -178,16 +178,17 @@ src-tauri/src/
 
 ## 8. 质量门禁（ADR-0009）
 
-| 门禁 | 命令 / 位置 | 当前结果（2026-12-07） |
+| 门禁 | 命令 / 位置 | 判据 |
 |---|---|---|
-| 版本一致性（五文件六落点） | `node scripts/check-version-sync.mjs` | 六处 `0.9.15` |
+| 版本一致性（五文件六落点） | `node scripts/check-version-sync.mjs` | 六落点一致（版本现查） |
+| 命令一致性 | `node scripts/check-command-parity.mjs`（自检 `check-command-parity.self-test.mjs`） | 已接入 `ci.yml` 门禁（Rust 注册与前端封装同集合、无重复） |
 | 前端类型检查 | `npx tsc --noEmit` 与 `npx tsc -p tsconfig.node.json --noEmit` | 均退出码 0 |
-| 前端构建 | `npm run build` | 成功（452.30 kB / gzip 140.34 kB） |
-| 前端布局回归 | `python scripts/verify-layout.py`（33 项） | 33/33 |
-| CSP 回归 | `python scripts/verify-csp.py`（8 项） | 8/8 |
+| 前端构建 | `npm run build` | 成功（体积以本次构建输出为准） |
+| 前端布局回归 | `python scripts/verify-layout.py` | `nightly.yml` 运行（固定 4173 preview，`continue-on-error`） |
+| CSP 回归 | `python scripts/verify-csp.py` | 已接入 `ci.yml` 门禁（自起随机端口） |
 | Rust 静态检查 | `cargo check --all-targets` | 零警告 |
-| Rust 单元测试 | `cargo test --lib` | 249 项 |
-| 离线集成测试 | `ci.yml` 内 13 个文件 | 全通过 |
-| 未接线测试（缺口） | `startup_inactive_entries_test`、`hmr_reload_test`、`plugin_unaddressable_disable_test` | 本地通过，**不在 ci.yml / nightly.yml** |
+| Rust 单元测试 | `cargo test --lib` | 全通过（项数以本次运行输出为准） |
+| 离线集成测试 | `ci.yml` 集成测试步骤 | 以 `ci.yml` 为准 |
+| 历史离线回归 | `startup_inactive_entries_test`、`hmr_reload_test`、`plugin_unaddressable_disable_test`、`runtime_align_test` | 已接入 `ci.yml` 门禁 |
 | 网络/环境集成 | `.github/workflows/nightly.yml`（`--ignored`，每日，不阻断 master） | 未在本机跑 |
 | 端到端验收 | `scripts/e2e-adr0006.ps1`（真实 dsh + 隔离 DSH_HOME，参数化路径） | 本机缺源码检出，**未执行** |

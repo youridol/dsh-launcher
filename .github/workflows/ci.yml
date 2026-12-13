@@ -51,6 +51,9 @@ jobs:
       - name: 版本一致性门禁（五文件六落点，ADR-0009 D1/D2）
         run: node scripts/check-version-sync.mjs
 
+      - name: 命令一致性门禁（generate_handler 与 tauri.ts invoke 必须同集合）
+        run: node scripts/check-command-parity.mjs
+
       - name: 类型检查（tsc）
         run: npx tsc --noEmit
 
@@ -59,6 +62,25 @@ jobs:
 
       - name: 前端构建（vite build）
         run: npm run build
+
+      - name: 安装 Python（几何 / CSP 回归依赖）
+        # pin 到不可变 commit SHA（ADR-0009 D17），`# v5` 为可读的来源标注。
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装 playwright 及 Chromium（几何 / CSP 回归无头浏览器）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install playwright
+          python -m playwright install chromium
+
+      - name: 工具链面板几何回归（verify-toolchain-layout.py，自起随机端口）
+        # 自包含：仅需上一步 npm run build 产出的 dist/，不依赖外部状态，适合门禁。
+        run: python scripts/verify-toolchain-layout.py
+
+      - name: CSP 回归（verify-csp.py，自起随机端口静态服务 dist/）
+        run: python scripts/verify-csp.py
 
       - name: Rust 检查（cargo check 零警告，含全部 target）
         run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
@@ -90,3 +112,8 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --test install_cancel_test
           # TC-03：前后端 DTO 字段集合契约（纯源码对账，无网络/环境依赖）
           cargo test --manifest-path src-tauri/Cargo.toml --test contract_types_test
+          # 历史遗留：此前只在本地手工跑的 4 个离线回归（纯 fixtures/纯函数，无网络），现接入门禁
+          cargo test --manifest-path src-tauri/Cargo.toml --test startup_inactive_entries_test
+          cargo test --manifest-path src-tauri/Cargo.toml --test hmr_reload_test
+          cargo test --manifest-path src-tauri/Cargo.toml --test plugin_unaddressable_disable_test
+          cargo test --manifest-path src-tauri/Cargo.toml --test runtime_align_test

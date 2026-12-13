@@ -1,0 +1,36 @@
+{
+  "name": "agent-ablations",
+  "frozenAt": "2026-12-13",
+  "threshold": {
+    "metric": "median-score",
+    "minimumAdvantage": 2,
+    "rule": "除非较大的文本集的中位数得分至少比较小的文本集高出 2 分，否则丢弃较大的文本集。",
+    "largeCondition": "A",
+    "smallCondition": "C"
+  },
+  "tasks": {
+    "T1": {
+      "description": "增量改动：为现有 Rust 命令新增字段并同步前端 DTO",
+      "checks": ["command-parity", "contract-types", "tsc"],
+      "scoreMapping": { "3": 4, "2": 2, "1": 1, "0": 0 }
+    },
+    "T2": {
+      "description": "修复回归：让 fixture 驱动断言从红变绿",
+      "checks": ["hmr_reload_test", "integration-no-regression"],
+      "scoreMapping": "hmrOk*2 + noRegress*2"
+    }
+  },
+  "conditions": {
+    "A": { "label": "完整当前指令", "files": ["AGENTS.md", "CONTEXT.md", "docs/DESIGN.md", "<related-adr>"] },
+    "B": { "label": "仅领域相关指令", "files": ["CONTEXT.md", "<related-adr>"] },
+    "C": { "label": "仅最简根目录指令", "files": [] }
+  },
+  "scoring": {
+    "range": [0, 1, 2, 3, 4],
+    "envMissingExitCode": 2,
+    "decisionSet": ["keep-large", "keep-small", "insufficient-data"],
+    "defaultDecisionOnInsufficientData": "insufficient-data"
+  },
+  "runsPerCondition": 3,
+  "boundary": "本脚本族仅装配与确定性评分，不替代多智能体执行与独立模型盲评；不得据脚本产物删除判断性文本。"
+}

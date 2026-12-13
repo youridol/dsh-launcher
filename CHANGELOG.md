@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.25] - 2026-12-13
+
+### 变更（面向智能体文本审计：机制化与文档精简）
+
+- **门禁固化**：`scripts/check-command-parity.mjs` 重构为可测纯函数，新增 `check-command-parity.self-test.mjs`（死命令 / 前端多 / 重复 / 空侧四类坏样本 + 漏解析哨兵），把「命令注册 == 前端封装」不变量从散文升级为可执行门禁。
+- **CI 接线**：`ci.yml` 新增 setup-python + playwright 及 `verify-toolchain-layout.py`、`verify-csp.py`（自起随机端口、只依赖 `dist/`）；`nightly.yml` 新增 `verify-layout.py`（固定 4173，`continue-on-error`）。
+- **文档精简**：`AGENTS.md`、`docs/DESIGN.md` 删除会腐烂的具体数字（事件数 / 项数 / 断言数 / 体积 / 版本快照），改为「现查 / 指针」；修正「未接线」过时结论。
+- **消融脚本化**：新增 `scripts/agent-ablations/{prepare-conditions,score-probe,adjudicate}.mjs` + `protocol.md` / `registry.json`，把盲法消融协议变为可装配、可确定性评分、可裁决的夹具（不伪造统计结论）。
+- **文档守卫**：新增 `scripts/check-doc-currency.mjs`（高置信黑名单、取证时点豁免、0 文件反向哨兵）。
+- **审计报告**：新增 `docs/AGENT_TEXT_AUDIT.md`，并将 `docs/agents-audit/inventory.json` 标注为历史快照。
+
 ## [0.9.24] - 2026-12-13
 
 ### 变更（修复切换 dsh 3.0.0-rc.1 无法启动：版本口径归一化与三方校验）
