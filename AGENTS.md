@@ -53,9 +53,11 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 | 备份 / 工具链 / GitHub 通道安装目录 | `%LOCALAPPDATA%\dsh-launcher\{backups, toolchain, github-dsh\deepseek-harness}` |
 | dsh 数据目录 | `DSH_HOME`（默认 `%USERPROFILE%\.dsh`），只读展示、不接管 |
 
-`config.json` 的 16 个落盘字段见 `core/config.rs::AppConfig`：`host`、`port`、三类镜像（`npm_registry` / `github_mirror` / `node_mirror`）、`github_token`、`node_version`（工具链面板可填，空值由 `AppConfig::effective_node_version` 取默认）、7 个开关（`close_exits` / `minimize_to_tray` / `keep_dsh_on_exit` / `keep_dsh_home_on_uninstall` / `auto_start_dsh` / `auto_open_browser` / `auto_sync_plugins`）、`editor_command` 与 `editor_prompt_seen`；另有不落盘的派生视图字段 `host_auto`（配置视图告诉前端是否处于自动检测，`AppConfig` 共 17 个字段）。
+`config.json` 的 18 个落盘字段见 `core/config.rs::AppConfig`：`host`、`port`、三类镜像（`npm_registry` / `github_mirror` / `node_mirror`）、`github_token`、三工具目标版本 `node_version` / `git_version` / `python_version`（工具链面板可填，空值分别由 `AppConfig::effective_node_version` / `effective_git_version` / `effective_python_version` 取默认）、7 个开关（`close_exits` / `minimize_to_tray` / `keep_dsh_on_exit` / `keep_dsh_home_on_uninstall` / `auto_start_dsh` / `auto_open_browser` / `auto_sync_plugins`）、`editor_command` 与 `editor_prompt_seen`；另有不落盘的派生视图字段 `host_auto`（配置视图告诉前端是否处于自动检测，`AppConfig` 共 19 个字段）。
 
 `host` 为 dsh web 监听地址：空值表示自动检测默认路由所在网卡的具体 IPv4（`core::port::detect_primary_ip`，结果缓存），也可由状态卡显式指定本机 IPv4/IPv6。启动参数固定携带 `--host <host>`；dsh 官方拒绝通配地址，启动前由 `core::port::check_bind` 校验地址属于本机且端口可绑定。端口探活、URL 捕获、内嵌窗口主机校验都必须带上该地址，不能写死 127.0.0.1。
+
+工具链面板版面约定：列定义单源在 `src/index.css` 的 `.tc-*` 与 `--tc-*`（行内间距 8px、区块间距 12px、行高 36px，均落 4px 网格）；三档按**容器宽度**（≥640 六列 / 480–639 信息组+操作组 / <480 堆叠），组件内不得写列宽。面板位于 `.app-main` 卡片内，主区最小 320px 减去主区与卡片各 16px 内边距 → 可用宽度极限约 **256px**，即窄档实测下界。
 
 其余目录：`src/components/ui/` shadcn 组件；`src/hooks/`；`src/lib/`；`src-tauri/capabilities/`（`default.json` 授主窗口，`dsh-web-gui.json` 只授内嵌 GUI 窗口 `opener:default` + loopback remote，远程页面无 IPC）；`src-tauri/tests/`（`fixtures/` 存脱敏真实快照）；`src-tauri/icons/`（`tray.png` 为托盘专用、方块占满画布；`32x32.png` 等为 bundle 图标）；`docs/`（`DESIGN.md`、`adr/`、`AUDIT_REPORT_STRICT.md`、`MIGRATION-2026-12-07.md`、`LESSONS-2026-12-07.md`）；`scripts/`（`generate-icons.ps1` 生成 bundle 图标，`generate-tray-icon.py` 生成托盘图标）；`.github/workflows/`（ci / release / nightly）；`png/`（README 配图）；`dist/`、`dist-bundles/`、`src-tauri/target/`、`node_modules/`、`logs/`、`.mnemon/` 全部忽略。
 
@@ -81,6 +83,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 | 后端集成测试 | `cargo test --manifest-path src-tauri/Cargo.toml --test <名称>` |
 | 打包 | `npm run tauri build` |
 | 布局回归 | `python scripts/verify-layout.py` |
+| 工具链面板几何回归 | `python scripts/verify-toolchain-layout.py` |
 | CSP 回归 | `python scripts/verify-csp.py` |
 | 端到端验收 | `pwsh -File scripts/e2e-adr0006.ps1 -Launcher <启动器路径> -RealDsh <dsh 命令路径> -DshSrc <源码目录>` |
 
@@ -91,6 +94,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 两个回归脚本都需要 Python playwright：
 
 - `verify-layout.py` 访问 `http://localhost:4173`，先 `npx vite preview --port 4173`；
+- `verify-toolchain-layout.py` 自起随机端口加载 `dist/?tc-fixture`，只需先 `npm run build`，输出 15 项几何断言；
 - `verify-csp.py` 自起随机端口静态服务加载 `dist/`，只需先 `npm run build`。
 
 两条分别输出 33 项 / 8 项断言，输出 UTF-8 中文；Windows 控制台乱码时设 `$env:PYTHONIOENCODING='utf-8'`。
@@ -99,7 +103,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 
 ## 三、发布版本规范
 
-版本号采用十进一递进，不是语义化版本（ADR-0004）：`X.Y.Z` 递增时 `Z` 加一，`Z` 过 9 则 `Y` 加一、`Z` 归零，`Y` 过 9 进 `X`。当前版本 `0.9.21`（2026-12-13 取证）。
+版本号采用十进一递进，不是语义化版本（ADR-0004）：`X.Y.Z` 递增时 `Z` 加一，`Z` 过 9 则 `Y` 加一、`Z` 归零，`Y` 过 9 进 `X`。当前版本 `0.9.23`（2026-12-13 取证）。
 
 版本号必须同步五个文件、六处位置且全部一致：
 
@@ -203,7 +207,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 
 ## 六、测试要求
 
-单元测试：`cargo test --lib`，当前 **288 项**通过（2026-12-13 实测）。
+单元测试：`cargo test --lib`，当前 **297 项**通过（2026-12-13 实测）。
 
 集成测试共 **26 个文件 100 项**，其中 7 项带 `#[ignore]`（夜间跑），本地 `cargo test --tests` 实测 **93 项通过、0 失败**（2026-12-13 实测）。其中 **14 个文件在 CI 门禁内**：`config_default_test`、`tray_icon_test`、`concurrency_test`、`icon_window_test`、`path_inject_test`、`github_channel_state_test`、`version_sync_test`、`part_b_compliance_test`、`plugin_pipeline_test`、`mcp_pipeline_test`、`skill_write_pipeline_test`、`skill_import_pipeline_test`、`contract_types_test`、`install_cancel_test`（v0.9.20 新接入）。
 
@@ -236,7 +240,7 @@ $env:DSH_LAUNCHER_E2E=1; cargo test --manifest-path src-tauri/Cargo.toml --test 
 
 测试失败处理：先复现并定位根因，没有证据不允许改代码。修复前按 `[问题定位]`、`[关键日志证据]`、`[解决方案设计]` 三段写预案；修复后按复现步骤回归验证，回复附验证结果。禁止 mock、伪造数据或仅为让测试通过的处理方式。
 
-**验证基线（v0.9.21，2026-12-13 实测）**：两个 tsc 检查退出码 0；`npm run build` 成功；版本一致性六处 `0.9.21`；`cargo check --all-targets` 零错误（仅 `mcp_pipeline_test` 一条既有命名警告）；288 项单元测试 + 26 个集成测试文件（执行 93 项）全部通过；`npm run tauri build` 产出 `dsh-launcher_0.9.21_x64-setup.exe`。布局回归 33/33、CSP 回归 8/8 仍为 v0.9.14 基线，本轮未重跑。
+**验证基线（v0.9.23，2026-12-13 实测）**：两个 tsc 检查退出码 0；`npm run build` 成功；版本一致性六处 `0.9.23`；`cargo check --all-targets` 零错误（仅 `mcp_pipeline_test` 一条既有命名警告）；297 项单元测试 + 26 个集成测试文件（执行 94 项）全部通过；工具链面板几何回归 15/15；布局回归 33/33、CSP 回归 8/8（本轮重跑通过）；`npm run tauri build` 产出 `dsh-launcher_0.9.23_x64-setup.exe`。
 
 ## 七、常见任务
 

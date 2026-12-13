@@ -30,11 +30,11 @@ src-tauri/src/
 ├── main.rs               # 二进制入口：判定 CLI 模式，否则进 GUI
 ├── lib.rs                # 应用装配：状态注册、托盘、事件、invoke_handler、panic hook
 ├── cli.rs                # 无 GUI CLI（plugin / skill / mcp），与 GUI 共用同一 core
-├── commands/             # Tauri IPC 薄壳（只做 spawn_blocking + 事件广播），共 49 条命令
+├── commands/             # Tauri IPC 薄壳（只做 spawn_blocking + 事件广播），共 58 条命令
 │   ├── dsh.rs            #   get_status / is_dsh_managed / get_web_url / probe_web_ready /
 │   │                     #   create_desktop_shortcut / create_web_gui_window / start|stop|restart|take_over
 │   ├── config.rs         #   监听地址 / 端口 / 镜像源 / 开关 / GitHub Token / 外部编辑器
-│   ├── toolchain.rs      #   detect / install / uninstall / batch_install / batch_uninstall
+│   ├── toolchain.rs      #   detect / install(version?) / uninstall / batch_* / toolchain_latest / set_toolchain_version
 │   ├── version.rs        #   list_versions / get_installed_version / install_version /
 │   │                     #   get_install_paths / uninstall
 │   ├── logs.rs           #   list_logs / read_log（含路径穿越防护）
@@ -57,7 +57,8 @@ src-tauri/src/
     ├── github.rs         #   GitHub 通道：tag 查询、clone/build、全局 shim、dsh 归属探测
     ├── install_task.rs   #   安装取消原语：全局单槽位 + 取消令牌（置位即杀进程树）+ RAII 释放
     ├── runtime_install.rs #  运行时与 profile 版本对齐：Node 引擎闸门 / 官方包对齐 / 收敛 / 校验
-    ├── toolchain.rs      #   工具链下载/解压/安装/卸载（Node/Git/Python）
+    ├── toolchain.rs      #   工具链下载/解压/安装/卸载（Node/Git/Python，版本参数化 + normalize/validate 校验）
+    ├── toolchain_latest.rs #  Node/Git/Python 上游最新版本查询（并行 + 10 分钟缓存 + 失败回退常量）
     ├── tray.rs           #   系统托盘与窗口关闭/最小化行为
     ├── plugin/           #   插件管理（ADR-0005）
     │   ├── mod.rs        #     服务门面：状态机 + 受管区块 + 官方通道调用 + 幂等/回滚 + 两条启停通道
@@ -106,6 +107,9 @@ src-tauri/src/
 2. 状态：`present` / `missing` / `mismatch`。门槛按数值段比较（`parse_first_mmp` + `node_meets_requirement` / `git_meets_requirement` / `python_meets_requirement`）；解析失败按 unknown，不误判。
 3. Node 走用户级 zip 解压到 `%LOCALAPPDATA%\dsh-launcher\toolchain\node` 并写入**用户 PATH**（免管理员）；Git 与 Python 走官方安装包（需 UAC，Python 为 currentUser）。
 4. 网络问题由镜像源解决（npm registry / GitHub 加速 / Node 二进制独立配置）。
+5. 版本管理界面为 Node.js / Git / Python 各呈现一条版本行：标题 → 上游最新 → 已安装 → 目标版本输入 → 卸载 → 统一按钮；npm 随 Node、无独立版本项，pnpm 作为「其他依赖」保留安装入口。
+6. 上游最新由 `core/toolchain_latest.rs::latest_all` 并行查询（失败回退内置常量并标 `fallback`）；统一按钮依「目标 vs 已装」显示安装/升级/重装，点击均按目标版本安装；目标版本持久化于 `config.json` 的 `node_version` / `git_version` / `python_version`。
+7. 版面约定：列定义单源在 `src/index.css` 的 `.tc-*` / `--tc-*`（行内 8px、区块 12px、行高 36px，均落 4px 网格）；三档按**容器宽度**（≥640 六列 / 480–639 信息组 + 操作组 / <480 堆叠），面板极限可用宽度约 256px；组件内不写列宽。
 
 ### 4.2 dsh 安装（双通道，ADR-0001/0003）
 

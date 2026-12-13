@@ -154,6 +154,7 @@ pub fn download_with_progress(
     url: &str,
     dest: &Path,
     tool_label: &str,
+    cancel: Option<&crate::core::install_task::CancelToken>,
 ) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -235,11 +236,17 @@ pub fn download_with_progress(
     );
     let mut cmd = command::hidden("powershell");
     cmd.args(["-NoProfile", "-Command", &ps]);
-    let out = command::run_with_timeout(cmd, Duration::from_secs(600))
-        .map_err(|e| format!("启动 PowerShell 下载失败: {e}"))?;
-    // 下载结束 → 停轮询线程
+    // 下载可被取消（约 200ms 内杀进程树）；先取结果再停轮询，避免取消/失败路径遗留轮询线程
+    let out_result = command::run_with_timeout_cancellable(cmd, Duration::from_secs(600), cancel);
     stop.store(true, Ordering::SeqCst);
     let _ = poller.join();
+    let out = out_result.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            format!("{tool_label} 下载已中断（未完成）")
+        } else {
+            format!("启动 PowerShell 下载失败: {e}")
+        }
+    })?;
 
     if !out.status.success() {
         return Err(format!(
@@ -502,25 +509,29 @@ fn read_reg_string(hkey: windows::Win32::System::Registry::HKEY, value_name: &st
 /// v0.4.0：安装成功后把 node_dir 写入**用户 PATH**（HKCU）——
 /// npm/pnpm 随 Node zip 自带于同一 node_dir（npm i -g 也装入该目录），
 /// 写入 PATH 即可让分发机器"npm/pnpm/dsh 找到且装到本启动器管理的目录"。
-pub fn install_node(logger: &Arc<Logger>) -> Result<String, String> {
+pub fn install_node(
+    logger: &Arc<Logger>,
+    version: &str,
+    cancel: Option<&crate::core::install_task::CancelToken>,
+) -> Result<String, String> {
     let cfg = AppConfig::load();
     // Node 官方 zip 地址；镜像源可通过配置覆盖
-    // 版本来自配置（空 = 内置默认）：dsh 的 engines.node 每版可能变
+    // 版本由调用方决策后传入（裸版本如 22.19.0，不带 v）：dsh 的 engines.node 每版可能变
     // （实测 0.2.3-alpha.4 要 22.19+，0.3.0-alpha.1 要 ^24.22.3 || >=26.13.1），
     // 写死会让"一键装 Node"在新版 dsh 上装出一个够不着的版本。
-    let effective = cfg.effective_node_version();
-    let version = effective.as_str();
-    let file = format!("node-{version}-win-x64.zip");
+    let version = version.trim().trim_start_matches('v');
+    let vtag = format!("v{version}");
+    let file = format!("node-{vtag}-win-x64.zip");
     let base = if cfg.node_mirror.is_empty() {
-        format!("https://nodejs.org/dist/{version}")
+        format!("https://nodejs.org/dist/{vtag}")
     } else {
-        format!("{}/{}", cfg.node_mirror.trim_end_matches('/'), version)
+        format!("{}/{}", cfg.node_mirror.trim_end_matches('/'), vtag)
     };
     let url = format!("{base}/{file}");
 
     let zip_path = toolchain_dir().join(&file);
     logger.progress("toolchain", crate::core::events::InstallPhase::Download, 0, "下载 Node…");
-    download_with_progress(logger, &url, &zip_path, "Node")?;
+    download_with_progress(logger, &url, &zip_path, "Node", cancel)?;
     logger.progress("toolchain", crate::core::events::InstallPhase::Download, 100, "Node 下载完成，解压中…");
 
     // 解压到临时目录，再把 node 目录提取出来
@@ -529,7 +540,7 @@ pub fn install_node(logger: &Arc<Logger>) -> Result<String, String> {
     logger.progress("toolchain", crate::core::events::InstallPhase::Install, 75, "Node 解压完成，部署中…");
 
     // 解压后结构：tmp/node-v22.19.0-win-x64/...
-    let extracted = tmp_dir.join(format!("node-{version}-win-x64"));
+    let extracted = tmp_dir.join(format!("node-{vtag}-win-x64"));
     let node_install = node_dir();
     if node_install.exists() {
         fs::remove_dir_all(&node_install).map_err(|e| e.to_string())?;
@@ -641,15 +652,19 @@ pub fn uninstall_node(logger: &Arc<Logger>) -> Result<String, String> {
     ))
 }
 
-/// Git 安装包本地路径
-pub fn git_installer_path() -> PathBuf {
-    toolchain_dir().join("Git-2.47.1-64-bit.exe")
+/// Git 安装包本地路径（版本参数化：裸版本如 2.47.1）
+pub fn git_installer_path(version: &str) -> PathBuf {
+    let version = version.trim().trim_start_matches('v');
+    toolchain_dir().join(format!("Git-{version}-64-bit.exe"))
 }
 
-/// Git 安装包下载 URL（可配 GitHub 镜像）
-pub fn git_installer_url() -> String {
+/// Git 安装包下载 URL（可配 GitHub 镜像，版本参数化：裸版本如 2.47.1）
+pub fn git_installer_url(version: &str) -> String {
     let cfg = AppConfig::load();
-    let path = "git-for-windows/git/releases/download/v2.47.1.windows.1/Git-2.47.1-64-bit.exe";
+    let version = version.trim().trim_start_matches('v');
+    let path = format!(
+        "git-for-windows/git/releases/download/v{version}.windows.1/Git-{version}-64-bit.exe"
+    );
     if cfg.github_mirror.is_empty() {
         format!("https://github.com/{path}")
     } else {
@@ -657,8 +672,51 @@ pub fn git_installer_url() -> String {
     }
 }
 
-/// Git 版本号（下载与注册表卸载入口用）
+/// Git 版本号（内置默认；下载与注册表卸载入口用）
 pub const GIT_VERSION: &str = "2.47.1";
+
+/// Python 内置默认版本（下载与回退值用）
+pub const PYTHON_VERSION: &str = "3.13.9";
+
+/// 归一化版本号：去首尾空白与前导 `v`（大小写不敏感）。
+///
+/// 为什么单独一个纯函数：前端、保存命令、安装命令三处都要"去 v、去空白"，
+/// 规则必须只有一份，否则 `set_toolchain_version` 存的值与安装时用的是两套。
+pub fn normalize_version(raw: &str) -> String {
+    raw.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+/// 校验版本号格式（空串视为合法 = 使用内置默认）。
+///
+/// - Node：必须三段 `X.Y.Z`（官方下载文件名 `node-vX.Y.Z-win-x64.zip` 依赖三段）
+/// - Git / Python：至少两段点分纯数字（Git 官方 `X.Y.Z.windows.N`、Python `X.Y[.Z]`）
+pub fn validate_version(name: &str, raw: &str) -> Result<(), String> {
+    let v = normalize_version(raw);
+    if v.is_empty() {
+        return Ok(()); // 空 = 内置默认
+    }
+    let parts: Vec<&str> = v.split('.').collect();
+    let all_numeric = parts
+        .iter()
+        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    if !all_numeric {
+        return Err(format!("版本号格式不对：{raw}（只能包含数字和点）"));
+    }
+    match name {
+        "node" => {
+            if parts.len() != 3 {
+                return Err(format!("Node 版本号须为三段，如 24.22.3（当前：{raw}）"));
+            }
+        }
+        "git" | "python" => {
+            if parts.len() < 2 {
+                return Err(format!("版本号至少两段，如 2.47（当前：{raw}）"));
+            }
+        }
+        other => return Err(format!("不支持的工具链: {other}")),
+    }
+    Ok(())
+}
 
 /// 解析注册表 UninstallString → (可执行文件路径, 附加参数列表)
 /// 处理：整体引号包裹（"C:\...\unins000.exe"）、引号路径 + 参数（"...\python.exe" /uninstall）
@@ -784,14 +842,19 @@ pub fn uninstall_python(logger: &Arc<Logger>) -> Result<String, String> {
 
 /// 下载并静默安装 Python（官方完整安装包；写入当前用户 + 加入 PATH）。
 /// Start-Process -Wait 同步等待安装器结束（含 UAC 确认），返回时安装已完成。
-pub fn install_python(logger: &Arc<Logger>) -> Result<String, String> {
-    let version = "3.13.9"; // 官方 python.org 3.13 系列稳定版（满足 3.10+ 要求）
+pub fn install_python(
+    logger: &Arc<Logger>,
+    version: &str,
+    cancel: Option<&crate::core::install_task::CancelToken>,
+) -> Result<String, String> {
+    // 版本由调用方决策后传入（裸版本如 3.13.9）；内置默认见常量 PYTHON_VERSION
+    let version = version.trim().trim_start_matches('v');
     let exe_name = format!("python-{version}-amd64.exe");
     let dest = toolchain_dir().join(&exe_name);
     let url = format!("https://www.python.org/ftp/python/{version}/{exe_name}");
     logger.progress("toolchain", crate::core::events::InstallPhase::Download, 0, "下载 Python…");
     // 下载带实时进度（轮询文件大小 + Content-Length 占比）
-    download_with_progress(logger, &url, &dest, "Python")?;
+    download_with_progress(logger, &url, &dest, "Python", cancel)?;
     logger.progress("toolchain", crate::core::events::InstallPhase::Install, 0, "Python 下载完成，启动安装（UAC 确认后开始）…");
     // 静默安装：当前用户 + 加入 PATH + pip
     // /quiet /InstallAllUsers=0 /PrependPath=1 /Include_pip=1
@@ -840,10 +903,17 @@ pub fn install_python(logger: &Arc<Logger>) -> Result<String, String> {
     });
 
     // v0.4.13（审计修复 2.8）：安装器 -Wait 给 20 分钟兜底（UAC 无响应/安装器卡死）
-    let out = command::run_with_timeout(c, std::time::Duration::from_secs(1200))
-        .map_err(|e| format!("启动 Python 安装失败: {e}"))?;
+    // 可被取消：先取结果再停轮询，取消返回中文「已中断」而非报成功
+    let out_result = command::run_with_timeout_cancellable(c, std::time::Duration::from_secs(1200), cancel);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = poller.join();
+    let out = out_result.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            "Python 安装已中断（未完成）".to_string()
+        } else {
+            format!("启动 Python 安装失败: {e}")
+        }
+    })?;
 
     if !out.status.success() {
         return Err(format!(
@@ -1038,5 +1108,50 @@ mod tests {
         assert_eq!(download_percent(500, 0), 0);
         // 真实 Python 27.4MB：中点≈50
         assert_eq!(download_percent(14_380_888, 28_761_776), 50);
+    }
+
+    /// 归一化：去首尾空白与前导 v（大小写不敏感），空串不变
+    #[test]
+    fn test_normalize_version() {
+        use super::normalize_version;
+        assert_eq!(normalize_version(" v24.22.3 "), "24.22.3");
+        assert_eq!(normalize_version("V3.13.9"), "3.13.9");
+        assert_eq!(normalize_version("2.47.1"), "2.47.1");
+        assert_eq!(normalize_version(""), "");
+    }
+
+    /// 校验：空串合法（内置默认）；Node 必须三段；Git/Python 至少两段纯数字
+    #[test]
+    fn test_validate_version() {
+        use super::validate_version;
+        assert!(validate_version("node", "").is_ok());
+        assert!(validate_version("node", "24.22.3").is_ok());
+        assert!(validate_version("node", "v24.22.3").is_ok());
+        assert!(validate_version("node", "24.22").is_err(), "Node 段数不足须拒");
+        assert!(validate_version("node", "24.22.3.1").is_err(), "Node 四段须拒");
+        assert!(validate_version("node", "24.22.x").is_err(), "含非数字须拒");
+        assert!(validate_version("git", "2.47").is_ok());
+        assert!(validate_version("git", "2.47.1").is_ok());
+        assert!(validate_version("python", "3.13.9").is_ok());
+        assert!(validate_version("python", "3").is_err(), "单段须拒");
+        assert!(validate_version("git", "2..1").is_err(), "空段须拒");
+        assert!(validate_version("go", "1.2.3").is_err(), "未知工具须拒");
+    }
+
+    /// 版本参数化：Git URL/文件名随传入版本变化，不再写死 2.47.1
+    #[test]
+    fn test_git_installer_versioned() {
+        use super::{git_installer_path, git_installer_url};
+        let url = git_installer_url("2.48.1");
+        assert!(
+            url.contains("v2.48.1.windows.1/Git-2.48.1-64-bit.exe"),
+            "URL 应随版本拼接: {url}"
+        );
+        let path = git_installer_path("2.48.1");
+        assert!(path
+            .to_string_lossy()
+            .contains("Git-2.48.1-64-bit.exe"));
+        // 前导 v 也应归一化
+        assert!(git_installer_url("v2.48.1").contains("v2.48.1.windows.1"));
     }
 }

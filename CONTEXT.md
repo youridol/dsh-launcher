@@ -21,6 +21,15 @@
 
   版本门槛：Node 22.19+ / 24+、Git 2.26+、Python 3.10+。门槛比较由 `commands/toolchain.rs` 的 `parse_first_mmp` 与三个 `*_meets_requirement` 负责，解析失败按 unknown 处理、不误判 `mismatch`。
 
+- **上游最新版本号（latest）**：各工具官方渠道当前最新稳定版，只读展示；查询失败回退内置默认并标 `fallback`。
+- **目标版本（target version）**：版本行输入框指定、本次安装/升级/重装要落地的版本；空 = 内置默认；持久化在 `config.json` 的 `node_version` / `git_version` / `python_version`。
+- **统一三态按钮**：同一按钮依「目标版本 vs 已安装版本」显示 **安装**（未装）/ **升级**（目标≠已装）/ **重装**（目标=已装），点击均执行「按目标版本安装」。
+- **npm 归属**：npm 随 Node 提供，面板无独立版本项；pnpm 属「其他依赖」，保留安装入口。
+- **列（column）/ 列对齐**：版本行六类元素各自的固定轨道；列宽由 `.tc-*` 单源下发，跨行同名列左右边界一致。
+- **语义分组**：信息组（标题/上游/已安装）与操作组（目标/卸载/主操作）；换行只换组、不拆组。
+- **基准间距**：行内 8px、区块 12px、行高 36px，均落 4px 网格。
+- **冗余文案**：可由列头/徽标/图标承载的重复说明；精简时保留操作语义、状态、异常原因与下一步动作。
+
 - **安装通道（install channel）**：dsh 的来源，两个 —— **GitHub 源码通道**（clone + pnpm 构建，只接受 tags 引用，形如 `dsh-v0.1.2-alpha.1`）与 **npm 通道**（registry 上现有版本）。两条通道各自列版本，不做跨通道对齐；全局同时只有一个激活版本，切换 = 先卸载再装（ADR-0003）。
 - **版本目录（version dir）**：npm 通道装进 npm 全局 prefix，GitHub 通道构建在 `%LOCALAPPDATA%\dsh-launcher\github-dsh\deepseek-harness`。两者产物不同、各自独立，全局仅激活一个。
 

@@ -26,4 +26,5 @@ pub mod skill;
 pub mod stream;
 pub mod text;
 pub mod toolchain;
+pub mod toolchain_latest;
 pub mod tray;

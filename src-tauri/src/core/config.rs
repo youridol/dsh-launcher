@@ -36,6 +36,10 @@ pub struct AppConfig {
     /// （实测 0.2.3-alpha.4 要 22.19+，0.3.0-alpha.1 要 `^24.22.3 || >=26.13.1`），
     /// 写死的版本在下一版 dsh 上就装不动了。
     pub node_version: String,
+    /// 工具链要安装的 Git 版本（空 = 内置默认 `GIT_VERSION`）
+    pub git_version: String,
+    /// 工具链要安装的 Python 版本（空 = 内置默认 `PYTHON_VERSION`）
+    pub python_version: String,
     /// 主窗口关闭按钮行为：true = 直接退出（含 dsh），false = 最小化到托盘
     pub close_exits: bool,
     /// 最小化到托盘
@@ -72,6 +76,8 @@ impl Default for AppConfig {
             github_token: String::new(),
             node_mirror: String::new(),
             node_version: String::new(),
+            git_version: String::new(),
+            python_version: String::new(),
             close_exits: false,
             minimize_to_tray: true,
             keep_dsh_on_exit: false,
@@ -129,6 +135,26 @@ impl AppConfig {
         } else {
             format!("v{configured}")
         }
+    }
+
+    /// 工具链实际要装的 Git 版本：配置优先，空值用内置默认。
+    /// 返回**裸版本**（无 `v` 前缀，如 `2.47.1`），与官方安装包 URL 拼接约定一致。
+    pub fn effective_git_version(&self) -> String {
+        let configured = self.git_version.trim();
+        if configured.is_empty() {
+            return crate::core::toolchain::GIT_VERSION.to_string();
+        }
+        crate::core::toolchain::normalize_version(configured)
+    }
+
+    /// 工具链实际要装的 Python 版本：配置优先，空值用内置默认。
+    /// 返回**裸版本**（无 `v` 前缀，如 `3.13.9`）。
+    pub fn effective_python_version(&self) -> String {
+        let configured = self.python_version.trim();
+        if configured.is_empty() {
+            return crate::core::toolchain::PYTHON_VERSION.to_string();
+        }
+        crate::core::toolchain::normalize_version(configured)
     }
 }
 
@@ -569,5 +595,30 @@ mod tests {
         assert_eq!(cfg.effective_node_version(), "v24.22.3", "无 v 前缀要补上");
         cfg.node_version = "v26.13.1".to_string();
         assert_eq!(cfg.effective_node_version(), "v26.13.1");
+    }
+
+    #[test]
+    fn test_effective_git_python_version_uses_config_then_default() {
+        use super::AppConfig;
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            cfg.effective_git_version(),
+            crate::core::toolchain::GIT_VERSION
+        );
+        assert_eq!(
+            cfg.effective_python_version(),
+            crate::core::toolchain::PYTHON_VERSION
+        );
+        cfg.git_version = "2.48.1".to_string();
+        assert_eq!(cfg.effective_git_version(), "2.48.1");
+        cfg.git_version = "v2.48.1".to_string();
+        assert_eq!(cfg.effective_git_version(), "2.48.1", "应去前导 v");
+        cfg.python_version = "3.14.0".to_string();
+        assert_eq!(cfg.effective_python_version(), "3.14.0");
+        cfg.python_version = String::new();
+        assert_eq!(
+            cfg.effective_python_version(),
+            crate::core::toolchain::PYTHON_VERSION
+        );
     }
 }

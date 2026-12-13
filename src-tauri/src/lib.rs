@@ -364,6 +364,8 @@ pub fn run() {
             commands::config::clear_github_token,
             commands::config::set_switches,
             commands::config::set_node_version,
+            commands::toolchain::toolchain_latest,
+            commands::toolchain::set_toolchain_version,
             commands::toolchain::detect_toolchain,
             commands::toolchain::install_toolchain,
             commands::toolchain::uninstall_toolchain,

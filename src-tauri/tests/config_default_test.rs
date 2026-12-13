@@ -13,6 +13,24 @@ fn test_default_port_is_3080() {
 }
 
 #[test]
+fn test_default_toolchain_versions_empty_and_effective_fallback() {
+    let cfg = AppConfig::default();
+    // 三工具目标版本默认均空（空 = 内置默认）
+    assert!(cfg.node_version.is_empty(), "默认 node_version 应为空串");
+    assert!(cfg.git_version.is_empty(), "默认 git_version 应为空串");
+    assert!(cfg.python_version.is_empty(), "默认 python_version 应为空串");
+    // 空值回退内置默认常量
+    assert_eq!(
+        cfg.effective_git_version(),
+        dsh_launcher_lib::core::toolchain::GIT_VERSION
+    );
+    assert_eq!(
+        cfg.effective_python_version(),
+        dsh_launcher_lib::core::toolchain::PYTHON_VERSION
+    );
+}
+
+#[test]
 fn test_default_switches() {
     let cfg = AppConfig::default();
     // 默认：最小化到托盘开、保留 DSH_HOME 开、自动开浏览器开；其余关

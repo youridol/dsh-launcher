@@ -11,7 +11,7 @@ use tauri::State;
 /// 配置读-改-写互斥锁（进程级单例）。
 /// v0.4.13（审计修复 2.6）：set_* 命令此前各自 load→改→save 全量写回，
 /// 并发保存（端口/镜像/开关）会互相覆盖丢失更新。统一在此串行化。
-fn cfg_write_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn cfg_write_lock() -> std::sync::MutexGuard<'static, ()> {
     static CFG_MUTEX: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
     CFG_MUTEX
         .get_or_init(|| Mutex::new(()))
@@ -40,6 +40,10 @@ pub struct ConfigView {
     pub node_mirror: String,
     /// 工具链要安装的 Node 版本（空 = 内置默认）
     pub node_version: String,
+    /// 工具链要安装的 Git 版本（空 = 内置默认）
+    pub git_version: String,
+    /// 工具链要安装的 Python 版本（空 = 内置默认）
+    pub python_version: String,
     pub close_exits: bool,
     pub minimize_to_tray: bool,
     pub keep_dsh_on_exit: bool,
@@ -66,6 +70,8 @@ impl From<AppConfig> for ConfigView {
             github_token_valid: crate::core::config::looks_like_github_token(&c.github_token),
             node_mirror: c.node_mirror,
             node_version: c.node_version,
+            git_version: c.git_version,
+            python_version: c.python_version,
             close_exits: c.close_exits,
             minimize_to_tray: c.minimize_to_tray,
             keep_dsh_on_exit: c.keep_dsh_on_exit,

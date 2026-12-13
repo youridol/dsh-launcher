@@ -21,7 +21,9 @@
 //! 修复 Windows 中文系统 cmd/npm 报错乱码（"不是内部或外部命令" 等）。
 
 use crate::core::command;
+use crate::core::config::AppConfig;
 use crate::core::events::InstallPhase;
+use crate::core::install_task::CancelToken;
 use crate::core::logging::Logger;
 use crate::core::toolchain as core_toolchain;
 use serde::Serialize;
@@ -51,6 +53,96 @@ pub struct BatchResult {
     pub message: String,
 }
 
+/// 某工具链上游最新版本查询结果（对应前端 `LatestInfo`）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestInfo {
+    /// 工具链名（node / git / python）
+    pub name: String,
+    /// 归一化上游最新版本（不带 `v`）
+    pub version: String,
+    /// 来源：`live`（真查到）/ `fallback`（查询失败，回退内置默认）
+    pub source: String,
+}
+
+/// 查询 Node/Git/Python 上游最新版本（并行，失败各自回退内置常量）。
+/// `force=true` 绕过 10 分钟缓存（面板「重试」用）。
+#[tauri::command]
+pub async fn toolchain_latest(force: bool) -> Vec<LatestInfo> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let map = crate::core::toolchain_latest::latest_all(force);
+        crate::core::toolchain_latest::VERSIONED_TOOLCHAINS
+            .iter()
+            .filter_map(|name| {
+                map.get(name).map(|v| LatestInfo {
+                    name: (*name).to_string(),
+                    version: v.version.clone(),
+                    source: v.source.as_str().to_string(),
+                })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 计算某工具链本次安装的目标版本（裸版本，无 `v` 前缀）。
+/// 优先级：显式 `version`（校验后）→ 已保存配置 → 内置默认。无版本的 pnpm 返回空串。
+fn resolve_target_version(name: &str, explicit: Option<&str>) -> Result<String, String> {
+    if !matches!(name, "node" | "git" | "python") {
+        return Ok(String::new());
+    }
+    if let Some(raw) = explicit {
+        let norm = core_toolchain::normalize_version(raw);
+        if !norm.is_empty() {
+            core_toolchain::validate_version(name, &norm)?;
+            return Ok(norm);
+        }
+    }
+    let cfg = AppConfig::load();
+    Ok(match name {
+        "node" => cfg
+            .effective_node_version()
+            .trim_start_matches(['v', 'V'])
+            .to_string(),
+        "git" => cfg.effective_git_version(),
+        "python" => cfg.effective_python_version(),
+        _ => String::new(),
+    })
+}
+
+/// 保存某工具链的目标版本（空串 = 内置默认）。三工具统一入口，取代仅 Node 的 `set_node_version`。
+#[tauri::command]
+pub fn set_toolchain_version(
+    state: tauri::State<'_, crate::AppState>,
+    name: String,
+    version: String,
+) -> Result<(), String> {
+    if !matches!(name.as_str(), "node" | "git" | "python") {
+        return Err(format!("不支持的工具链: {name}"));
+    }
+    let norm = core_toolchain::normalize_version(&version);
+    core_toolchain::validate_version(&name, &norm)?;
+    let _guard = crate::commands::config::cfg_write_lock();
+    let mut cfg = AppConfig::load();
+    match name.as_str() {
+        "node" => cfg.node_version = norm.clone(),
+        "git" => cfg.git_version = norm.clone(),
+        "python" => cfg.python_version = norm.clone(),
+        _ => unreachable!(),
+    }
+    cfg.save()?;
+    let display = if norm.is_empty() {
+        "内置默认".to_string()
+    } else {
+        norm.clone()
+    };
+    state
+        .logger
+        .info(&format!("工具链 {name} 目标版本已设为 {display}"));
+    Ok(())
+}
+
 /// 检测所有工具链（异步：多进程版本探测放后台）
 #[tauri::command]
 pub async fn detect_toolchain() -> Vec<ToolchainItem> {
@@ -75,14 +167,22 @@ pub async fn install_toolchain(
     app: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
     name: String,
+    version: Option<String>,
 ) -> Result<String, String> {
     let logger = Arc::clone(&state.logger);
+    let installs = Arc::clone(&state.installs);
     tauri::async_runtime::spawn_blocking(move || {
+        // 目标版本优先级：显式 version（校验后）→ 已保存配置 → 内置默认（裸版本，无 v）
+        let target = resolve_target_version(&name, version.as_deref())?;
+        // 占全局取消槽位（dsh 与工具链共享一个槽）；guard Drop 时释放，含失败/取消
+        let guard = installs.begin()?;
+        let token = guard.token();
+        let cancel = Some(&token);
         let result = match name.as_str() {
-            "node" => install_node(&logger),
-            "git" => install_git(&logger),
+            "node" => install_node(&logger, &target, cancel),
+            "git" => install_git(&logger, &target, cancel),
             "pnpm" => install_pnpm(&logger),
-            "python" => install_python(&logger),
+            "python" => install_python(&logger, &target, cancel),
             other => Err(format!("不支持的工具链: {other}")),
         };
         // 广播工具链变更（前端刷新条目状态 present/missing）。
@@ -186,11 +286,13 @@ pub async fn batch_install_toolchains(
                 });
                 continue;
             }
+            // 批量安装用各工具「已保存配置/内置默认」版本（不支持单独指定，无取消令牌）
+            let default_ver = resolve_target_version(name, None).unwrap_or_default();
             let r = match name {
-                "node" => install_node(&logger),
+                "node" => install_node(&logger, &default_ver, None),
                 "pnpm" => install_pnpm(&logger),
-                "git" => install_git(&logger),
-                "python" => install_python(&logger),
+                "git" => install_git(&logger, &default_ver, None),
+                "python" => install_python(&logger, &default_ver, None),
                 _ => unreachable!(),
             };
             match r {
@@ -530,17 +632,25 @@ fn detect_python_fallback() -> Option<String> {
 }
 
 /// 安装 Node：官方 zip 解压到用户级目录（免管理员）+ 写用户 PATH
-fn install_node(logger: &Arc<Logger>) -> Result<String, String> {
-    core_toolchain::install_node(logger)
+fn install_node(
+    logger: &Arc<Logger>,
+    version: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<String, String> {
+    core_toolchain::install_node(logger, version, cancel)
 }
 
 /// 安装 Git：官方安装包，需提权（runas）
-fn install_git(logger: &Arc<Logger>) -> Result<String, String> {
-    let url = core_toolchain::git_installer_url();
-    let dest = core_toolchain::git_installer_path();
+fn install_git(
+    logger: &Arc<Logger>,
+    version: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<String, String> {
+    let url = core_toolchain::git_installer_url(version);
+    let dest = core_toolchain::git_installer_path(version);
     logger.progress("toolchain", InstallPhase::Download, 0, "下载 Git 安装包…");
     // 下载带实时进度（轮询文件大小 + Content-Length 占比）
-    core_toolchain::download_with_progress(logger, &url, &dest, "Git")?;
+    core_toolchain::download_with_progress(logger, &url, &dest, "Git", cancel)?;
     logger.progress("toolchain", InstallPhase::Download, 100, "Git 安装包下载完成");
     logger.info("启动 Git 静默安装（请在弹出的 UAC 中确认）…");
     logger.progress("toolchain", InstallPhase::Install, 0, "等待 UAC 确认…");
@@ -550,9 +660,14 @@ fn install_git(logger: &Arc<Logger>) -> Result<String, String> {
     );
     let mut c = command::hidden("powershell");
     c.args(["-NoProfile", "-Command", &ps]);
-    let out = c
-        .output()
-        .map_err(|e| format!("启动 Git 安装失败: {e}"))?;
+    let out = command::run_with_timeout_cancellable(c, std::time::Duration::from_secs(600), cancel)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                "Git 安装已中断（未完成）".to_string()
+            } else {
+                format!("启动 Git 安装失败: {e}")
+            }
+        })?;
     if !out.status.success() {
         return Err(format!(
             "Git 安装启动失败: {}",
@@ -608,8 +723,12 @@ fn install_pnpm(logger: &Arc<Logger>) -> Result<String, String> {
 }
 
 /// 安装 Python：官方完整安装包静默安装（提权；写 PATH）
-fn install_python(logger: &Arc<Logger>) -> Result<String, String> {
-    core_toolchain::install_python(logger)
+fn install_python(
+    logger: &Arc<Logger>,
+    version: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<String, String> {
+    core_toolchain::install_python(logger, version, cancel)
 }
 
 #[cfg(test)]
@@ -643,6 +762,25 @@ mod version_gate_tests {
         assert!(!node_meets_requirement("v23.5.0"));
         // 无法解析 → 不误报 mismatch
         assert!(node_meets_requirement("unknown"));
+    }
+
+    #[test]
+    fn test_resolve_target_version_explicit() {
+        use super::resolve_target_version;
+        // 显式版本优先、归一化去 v
+        assert_eq!(
+            resolve_target_version("git", Some("2.48.1")).unwrap(),
+            "2.48.1"
+        );
+        assert_eq!(
+            resolve_target_version("node", Some("v24.22.3")).unwrap(),
+            "24.22.3"
+        );
+        // 非法版本被拒
+        assert!(resolve_target_version("python", Some("bad")).is_err());
+        assert!(resolve_target_version("node", Some("24.22")).is_err());
+        // pnpm 无版本概念，返回空串
+        assert_eq!(resolve_target_version("pnpm", None).unwrap(), "");
     }
 
     #[test]

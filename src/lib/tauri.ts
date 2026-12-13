@@ -105,14 +105,32 @@ export function restartDsh(): Promise<string> {
   return invoke("restart_dsh");
 }
 
+/** 上游最新版本查询结果（对应 Rust LatestInfo） */
+export interface LatestInfo {
+  /** 工具链名（node / git / python） */
+  name: string;
+  /** 归一化上游最新版本（不带 v） */
+  version: string;
+  /** 来源：live（真查到）/ fallback（失败回退内置默认） */
+  source: "live" | "fallback";
+}
+
 /** 检测工具链 */
 export function detectToolchain(): Promise<ToolchainItem[]> {
   return invoke("detect_toolchain");
 }
 
-/** 一键安装工具链 */
-export function installToolchain(name: string): Promise<string> {
-  return invoke("install_toolchain", { name });
+/** 查询 Node/Git/Python 上游最新版本（force=true 绕过 10 分钟缓存） */
+export function toolchainLatest(force: boolean): Promise<LatestInfo[]> {
+  return invoke("toolchain_latest", { force });
+}
+
+/**
+ * 安装/升级/重装工具链。
+ * `version` 缺省（null）= 用已保存配置或内置默认；传入则按该目标版本安装。
+ */
+export function installToolchain(name: string, version?: string): Promise<string> {
+  return invoke("install_toolchain", { name, version: version ?? null });
 }
 
 /** 卸载工具链（node 同步删目录；git/python 启动官方卸载器 UAC） */
@@ -203,6 +221,10 @@ export interface AppConfig {
   nodeMirror: string;
   /** 工具链要安装的 Node 版本（空 = 内置默认） */
   nodeVersion: string;
+  /** 工具链要安装的 Git 版本（空 = 内置默认） */
+  gitVersion: string;
+  /** 工具链要安装的 Python 版本（空 = 内置默认） */
+  pythonVersion: string;
   closeExits: boolean;
   minimizeToTray: boolean;
   keepDshOnExit: boolean;
@@ -253,6 +275,14 @@ export function clearGithubToken(): Promise<void> {
 /** 设置工具链要安装的 Node 版本（空串 = 内置默认） */
 export function setNodeVersion(version: string): Promise<void> {
   return invoke("set_node_version", { version });
+}
+
+/** 设置某工具链目标版本（空串 = 内置默认）。三工具统一入口。 */
+export function setToolchainVersion(
+  name: "node" | "git" | "python",
+  version: string,
+): Promise<void> {
+  return invoke("set_toolchain_version", { name, version });
 }
 
 /** 保存滑动开关 */

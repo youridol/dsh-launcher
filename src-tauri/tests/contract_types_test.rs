@@ -233,6 +233,11 @@ const PAIRS: &[(&str, &str, &str)] = &[
         "BatchResult",
     ),
     (
+        "src-tauri/src/commands/toolchain.rs",
+        "LatestInfo",
+        "LatestInfo",
+    ),
+    (
         "src-tauri/src/commands/version.rs",
         "DshVersion",
         "DshVersion",
