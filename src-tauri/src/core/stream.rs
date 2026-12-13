@@ -12,6 +12,7 @@
 //! 3. on_line 回调可解析输出行（如 git clone 百分比）并推进度事件
 
 use crate::core::command;
+use crate::core::install_task::CancelToken;
 use crate::core::logging::{LogLevel, LogSource, Logger};
 use std::io::BufReader;
 use std::process::{Command, Stdio};
@@ -30,6 +31,30 @@ const DRAIN_GRACE: Duration = Duration::from_secs(8);
 /// 返回 false 可提前终止读取（一般不用）。
 pub type LineCallback = dyn Fn(LogLevel, &str) + Send + Sync + 'static;
 
+/// 流式执行的额外钩子（可中断 + spawn 回调）
+///
+/// 为什么做成结构体而不是继续加位置参数：调用点很多，位置参数一多必然写错。
+/// 默认值 = 旧行为（不可中断、不回调 pid），老调用方一行都不用改。
+#[derive(Clone, Default)]
+pub struct StreamHooks {
+    /// 取消令牌：置位后 200ms 内杀进程树并返回 `cancelled` 失败
+    pub cancel: Option<CancelToken>,
+    /// 子进程 spawn 成功后回调其 pid（交给取消令牌，实现"点了就真杀"）
+    pub on_spawn: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+}
+
+impl StreamHooks {
+    /// 只要取消能力的钩子
+    pub fn with_cancel(cancel: CancelToken) -> Self {
+        let token = cancel.clone();
+        let on_spawn: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |pid| token.set_pid(pid));
+        Self {
+            cancel: Some(cancel),
+            on_spawn: Some(on_spawn),
+        }
+    }
+}
+
 /// `run_streamed` 的失败详情：除「退出码」外，还带回**错误输出尾部**。
 ///
 /// 审计 BUG-1：此前 `run_streamed` 失败时只返回 `命令退出码: 1`，子进程的
@@ -43,6 +68,11 @@ pub struct StreamFailure {
     pub exit_code: Option<i32>,
     /// 是否因超时被强杀
     pub timed_out: bool,
+    /// 是否因用户取消被强杀（BUG：安装无法中断）
+    ///
+    /// 与 `timed_out` 分开：超时是"失控兜底"，取消是"用户主动放弃"，
+    /// 前端要显示不同文案，日志也不能记成超时。
+    pub cancelled: bool,
     /// **stdout** 尾部。
     ///
     /// 为何连 stdout 也保留：本仓实测（pnpm 11.24）**把致命错误也写到 stdout**——
@@ -81,6 +111,9 @@ impl StreamFailure {
         if let Some(error) = &self.io_error {
             return error.clone();
         }
+        if self.cancelled {
+            return "安装已中断（未完成）".to_string();
+        }
         if self.timed_out {
             return "命令执行超时已被强制终止（见日志）".to_string();
         }
@@ -95,6 +128,9 @@ impl StreamFailure {
     pub fn detail(&self) -> String {
         if let Some(error) = &self.io_error {
             return error.clone();
+        }
+        if self.cancelled {
+            return "安装已中断（未完成）".to_string();
         }
         let mut out = if self.timed_out {
             "命令超时被强制终止".to_string()
@@ -162,7 +198,27 @@ pub fn run_streamed(
     err_level: LogLevel,
     on_line: Option<Arc<LineCallback>>,
 ) -> Result<(), String> {
-    run_streamed_checked(logger, cmd, out_level, err_level, on_line).map_err(|e| e.message())
+    run_streamed_with(
+        logger,
+        cmd,
+        out_level,
+        err_level,
+        on_line,
+        StreamHooks::default(),
+    )
+}
+
+/// 与 [`run_streamed`] 相同，但可指定取消令牌 / spawn 回调（安装类任务用）。
+pub fn run_streamed_with(
+    logger: &Arc<Logger>,
+    cmd: Command,
+    out_level: LogLevel,
+    err_level: LogLevel,
+    on_line: Option<Arc<LineCallback>>,
+    hooks: StreamHooks,
+) -> Result<(), String> {
+    run_streamed_checked_with(logger, cmd, out_level, err_level, on_line, hooks)
+        .map_err(|e| e.message())
 }
 
 /// 与 [`run_streamed`] 相同，但失败时返回**结构化的 [`StreamFailure`]**。
@@ -171,10 +227,29 @@ pub fn run_streamed(
 /// 而不是只报「命令退出码: 1」。
 pub fn run_streamed_checked(
     logger: &Arc<Logger>,
+    cmd: Command,
+    out_level: LogLevel,
+    err_level: LogLevel,
+    on_line: Option<Arc<LineCallback>>,
+) -> Result<(), StreamFailure> {
+    run_streamed_checked_with(
+        logger,
+        cmd,
+        out_level,
+        err_level,
+        on_line,
+        StreamHooks::default(),
+    )
+}
+
+/// 与 [`run_streamed_checked`] 相同，但可中断（`hooks.cancel`）。
+pub fn run_streamed_checked_with(
+    logger: &Arc<Logger>,
     mut cmd: Command,
     out_level: LogLevel,
     err_level: LogLevel,
     on_line: Option<Arc<LineCallback>>,
+    hooks: StreamHooks,
 ) -> Result<(), StreamFailure> {
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -183,6 +258,10 @@ pub fn run_streamed_checked(
     let mut child = cmd
         .spawn()
         .map_err(|e| StreamFailure::io(format!("命令启动失败: {e}")))?;
+    // spawn 成功即把 pid 交给取消令牌：之后无论何时点取消都能真杀进程树
+    if let Some(on_spawn) = &hooks.on_spawn {
+        on_spawn(child.id());
+    }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -240,8 +319,40 @@ pub fn run_streamed_checked(
     // v0.4.13：看门狗轮询 + 总时长上限，超时强杀进程树（防永久挂起）。
     let started = Instant::now();
     let mut timed_out = false;
+    let mut cancelled = false;
     let mut wait_error: Option<String> = None;
     let status = loop {
+        // 用户取消优先于一切：立即杀进程树并退出等待
+        if let Some(token) = &hooks.cancel {
+            if token.is_cancelled() {
+                cancelled = true;
+                logger.log(
+                    LogSource::Launcher,
+                    LogLevel::Warn,
+                    &format!("安装已按要求中断，正在终止进程树（pid={}）", child.id()),
+                );
+                command::kill_process_tree(child.id());
+                let kill_deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) => {}
+                        Err(e) => {
+                            wait_error = Some(format!("等待命令退出失败: {e}"));
+                            break;
+                        }
+                    }
+                    if Instant::now() >= kill_deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                if wait_error.is_some() {
+                    break None;
+                }
+                break None;
+            }
+        }
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {}
@@ -287,6 +398,10 @@ pub fn run_streamed_checked(
         }
         thread::sleep(Duration::from_millis(200));
     };
+    // 子进程已结束，清空 pid（避免后续误杀被系统复用的 pid）
+    if let Some(token) = &hooks.cancel {
+        token.clear_pid();
+    }
 
     // 等待两个读取线程收尾（带宽限，避免孙进程持有管道时永久 join）
     if let Some(t) = t_out {
@@ -309,6 +424,14 @@ pub fn run_streamed_checked(
     if let Some(error) = wait_error {
         return Err(StreamFailure {
             io_error: Some(error),
+            stdout_tail,
+            stderr_tail,
+            ..Default::default()
+        });
+    }
+    if cancelled {
+        return Err(StreamFailure {
+            cancelled: true,
             stdout_tail,
             stderr_tail,
             ..Default::default()
@@ -402,18 +525,43 @@ pub fn run_cmd_script(
     err_level: LogLevel,
     on_line: Option<Arc<LineCallback>>,
 ) -> Result<(), String> {
+    run_cmd_script_with(
+        logger,
+        program,
+        args,
+        cwd,
+        err_level,
+        on_line,
+        StreamHooks::default(),
+    )
+}
+
+/// 与 [`run_cmd_script`] 相同，但可中断（安装类任务用）。
+pub fn run_cmd_script_with(
+    logger: &Arc<Logger>,
+    program: &str,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+    err_level: LogLevel,
+    on_line: Option<Arc<LineCallback>>,
+    hooks: StreamHooks,
+) -> Result<(), String> {
     let mut c = command::hidden_cmd(program);
     c.args(args);
     if let Some(dir) = cwd {
         c.current_dir(dir);
     }
-    run_streamed(logger, c, LogLevel::Info, err_level, on_line)
+    run_streamed_with(logger, c, LogLevel::Info, err_level, on_line, hooks)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::read_all_lines;
+    use super::{read_all_lines, run_streamed_checked_with, StreamHooks};
+    use crate::core::install_task::CancelToken;
+    use crate::core::logging::{LogLevel, Logger};
     use std::io::Cursor;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn collect(data: &[u8]) -> Vec<String> {
         let lines = std::cell::RefCell::new(Vec::new());
@@ -469,5 +617,44 @@ mod tests {
         assert!(lines[4].contains("Receiving objects:  45%"));
         assert!(lines[5].contains("Receiving objects: 100%"));
         assert_eq!(lines[6], "Resolving deltas: 100% (2685/2685), done.");
+    }
+
+    /// 关键路径回归（BUG：安装无法中断）：点取消必须**真的**停下长任务，
+    /// 且返回 `cancelled = true`（不能被记成"超时"或"退出码 -1"）。
+    ///
+    /// 用本地 ping（30 次 ≈ 29 秒）而不是网络命令：测试不依赖外网，超时上限 30 分钟
+    /// 也拦不住它，只有取消位能提前结束——这正好证明取消链路真的生效。
+    #[test]
+    fn test_cancel_stops_running_command() {
+        let logger = Arc::new(Logger::init());
+        let token = CancelToken::new();
+        let canceller = {
+            let token = token.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                token.cancel();
+            })
+        };
+        let mut cmd = crate::core::command::hidden_cmd("ping");
+        cmd.args(["-n", "30", "127.0.0.1"]);
+        let started = Instant::now();
+        let failure = run_streamed_checked_with(
+            &logger,
+            cmd,
+            LogLevel::Info,
+            LogLevel::Warn,
+            None,
+            StreamHooks::with_cancel(token),
+        )
+        .expect_err("被取消的命令必须返回 Err");
+        let elapsed = started.elapsed();
+        let _ = canceller.join();
+        assert!(failure.cancelled, "必须标记为取消而不是超时/退出码");
+        assert!(!failure.timed_out, "取消不得被记成超时");
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "取消后必须立即返回（实测 {elapsed:?}），不能等 ping 跑完"
+        );
+        assert_eq!(failure.message(), "安装已中断（未完成）");
     }
 }

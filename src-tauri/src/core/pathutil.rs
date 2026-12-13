@@ -43,16 +43,27 @@ fn path_contains(path: &str, dir: &str) -> bool {
         .any(|p| p.eq_ignore_ascii_case(dir))
 }
 
-/// 返回应前缀注入的 node_dir 字符串；无需注入（系统已有 node / 未装用户级 Node）时返回 None。
+/// 返回应前缀注入的 node_dir 字符串。
+///
+/// 决策（v0.9.21，修「升级 Node 不生效」）：**启动器自己装的 Node 一旦存在就必须优先**。
+/// 旧实现「系统 PATH 已有 node 就不注入」，导致：
+/// - 用户在设置里把 Node 版本改成 24.22.3、启动器也装好了内置副本，
+///   但本机系统 PATH 里还有 `D:\Program Files\nodejs`（24.12.0），
+///   dsh 子进程始终解析到那个旧版本 → 升级看起来"没用"。
+/// - Windows 的系统 PATH 永远排在用户 PATH 之前，靠写用户 PATH 无法翻盘，
+///   只有进程内前缀注入（`cmd.env("PATH", ...)`）能真正改变子进程解析结果。
+///
+/// 因此：内置副本存在 → 注入它（版本可控）；否则维持旧行为（系统已装则不注入）。
 pub fn node_dir_injection() -> Option<String> {
-    if node_in_system_path() || !user_node_installed() {
-        return None;
-    }
     let dir = node_bin_dir().to_string_lossy().to_string();
     if dir.is_empty() {
         return None;
     }
-    Some(dir)
+    if user_node_installed() {
+        return Some(dir);
+    }
+    // 未装内置副本：不动 PATH（用系统里已有的 node）
+    None
 }
 
 /// 把 node_dir 前缀注入 cmd 的 PATH（进程内生效；用于 dsh/pnpm/npm 等子进程）。

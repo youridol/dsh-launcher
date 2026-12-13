@@ -30,6 +30,12 @@ pub struct AppConfig {
     pub github_token: String,
     /// Node 二进制下载镜像（空 = 官方 nodejs.org）
     pub node_mirror: String,
+    /// 工具链要安装的 Node 版本（空 = 内置默认 `NODE_VERSION`）
+    ///
+    /// 为什么做成配置而不是写死常量：dsh 的 `engines.node` 会随版本变
+    /// （实测 0.2.3-alpha.4 要 22.19+，0.3.0-alpha.1 要 `^24.22.3 || >=26.13.1`），
+    /// 写死的版本在下一版 dsh 上就装不动了。
+    pub node_version: String,
     /// 主窗口关闭按钮行为：true = 直接退出（含 dsh），false = 最小化到托盘
     pub close_exits: bool,
     /// 最小化到托盘
@@ -65,6 +71,7 @@ impl Default for AppConfig {
             github_mirror: String::new(),
             github_token: String::new(),
             node_mirror: String::new(),
+            node_version: String::new(),
             close_exits: false,
             minimize_to_tray: true,
             keep_dsh_on_exit: false,
@@ -109,6 +116,20 @@ impl AppConfig {
             Some(s.to_string())
         }
     }
+
+    /// 工具链实际要装的 Node 版本：配置优先，空值用内置默认。
+    /// 返回值统一带 `v` 前缀（Node 官方下载路径形如 `dist/v24.22.3/`）。
+    pub fn effective_node_version(&self) -> String {
+        let configured = self.node_version.trim();
+        if configured.is_empty() {
+            return crate::core::toolchain::NODE_VERSION.to_string();
+        }
+        if configured.starts_with('v') {
+            configured.to_string()
+        } else {
+            format!("v{configured}")
+        }
+    }
 }
 
 /// 读取当前配置的 npm registry（为空时返回 None）。
@@ -127,6 +148,12 @@ pub enum LoadIssue {
     ParseFailed(String),
     /// `github_token` 为 `dpapi1:` 密文但解密失败（已置空，见审计 2.4）
     TokenDecryptFailed,
+    /// `github_token` 不是可用的 GitHub Token 形态（已忽略，见 BUG：GitHub 通道取不到版本）
+    ///
+    /// 实测事故：配置里躺着 30284 字符的脏值（无 `dpapi1:` 前缀的裸 DPAPI 十六进制），
+    /// 旧实现把它当明文塞进 git 认证头 → 30KB `AUTHORIZATION` 头 → GitHub 返回
+    /// `invalid credentials` / `431`，GitHub 通道整体不可用。
+    TokenFormatInvalid,
 }
 
 impl LoadIssue {
@@ -138,6 +165,9 @@ impl LoadIssue {
             ),
             LoadIssue::TokenDecryptFailed => {
                 "GitHub Token 解密失败（可能因更换用户或机器），已置空；请重新设置".to_string()
+            }
+            LoadIssue::TokenFormatInvalid => {
+                "GitHub Token 格式非法（既不是 dpapi1: 密文，也不是 GitHub Token 形态），已忽略；请重新设置或清空".to_string()
             }
         }
     }
@@ -173,13 +203,12 @@ impl AppConfig {
         };
         let mut issue = None;
         if let Some(s) = v.get("github_token").and_then(|t| t.as_str()) {
-            if s.starts_with(DPAPI_PREFIX) {
-                match decrypt_token(s) {
-                    Some(dec) => v["github_token"] = serde_json::Value::String(dec),
-                    None => {
-                        v["github_token"] = serde_json::Value::String(String::new());
-                        issue = Some(LoadIssue::TokenDecryptFailed);
-                    }
+            let raw = s.trim();
+            if !raw.is_empty() {
+                let (token, problem) = diagnose_token(raw);
+                v["github_token"] = serde_json::Value::String(token);
+                if let Some(problem) = problem {
+                    issue = Some(problem);
                 }
             }
         }
@@ -246,6 +275,83 @@ fn dirs_config_dir() -> PathBuf {
 
 const DPAPI_PREFIX: &str = "dpapi1:";
 
+/// 判断字符串是否像一个可用的 GitHub Token。
+///
+/// 为什么要判形态：git 认证头一旦被塞进脏值，GitHub 直接 401/431，整条
+/// GitHub 通道（版本列表 / clone）全废，而症状（`invalid credentials`）看不出
+/// 是本地配置坏了。形态不合格就在入口拦住，绝不发出去。
+///
+/// 接受：
+/// - 新版/细粒度 PAT：`ghp_…` / `github_pat_…` / `gho_…` / `ghu_…` / `ghs_…` / `ghr_…`
+/// - 旧式 40 位十六进制 token（OAuth / 经典 PAT）
+pub fn looks_like_github_token(raw: &str) -> bool {
+    let token = raw.trim();
+    if token.is_empty() || token.len() > 255 {
+        return false;
+    }
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    // 旧式：40 位十六进制
+    if token.len() == 40 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    const PREFIXES: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+    let Some(prefix) = PREFIXES.iter().find(|p| token.starts_with(**p)) else {
+        return false;
+    };
+    let body = &token[prefix.len()..];
+    body.len() >= 20
+        && body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 判断字符串是否是「没有 `dpapi1:` 前缀的裸 DPAPI 密文十六进制」。
+///
+/// 实测事故形态：30284 字符、以 `01000000` 开头（DPAPI blob 的 dwVersion 小端字节）。
+/// 旧实现只认前缀，于是把这坨密文当明文 token 用。这里识别出来并尝试解密，
+/// 能解开就恢复成正常 token，解不开就置空并告知用户。
+pub fn looks_like_legacy_dpapi_hex(raw: &str) -> bool {
+    let value = raw.trim();
+    value.len() >= 64
+        && value.len() % 2 == 0
+        && value.starts_with("01000000")
+        && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 诊断并归一化一个已落盘的 token 值。
+///
+/// 返回 `(可用明文 token, 可恢复问题)`：
+/// - 标准 `dpapi1:` 密文 → 解密；解出但不是 Token 形态 → 置空 + `TokenFormatInvalid`
+/// - 裸 DPAPI 十六进制 → 同上（历史/异常形态自愈）
+/// - 明文且形态合法 → 原样使用（非 Windows 开发环境）
+/// - 其余 → 置空 + `TokenFormatInvalid`
+pub fn diagnose_token(raw: &str) -> (String, Option<LoadIssue>) {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return (String::new(), None);
+    }
+    if raw.starts_with(DPAPI_PREFIX) {
+        return match decrypt_token(raw) {
+            Some(plain) if looks_like_github_token(&plain) => (plain, None),
+            Some(_) => (String::new(), Some(LoadIssue::TokenFormatInvalid)),
+            None => (String::new(), Some(LoadIssue::TokenDecryptFailed)),
+        };
+    }
+    if looks_like_legacy_dpapi_hex(raw) {
+        return match decrypt_hex(raw) {
+            Some(plain) if looks_like_github_token(&plain) => (plain, None),
+            Some(_) => (String::new(), Some(LoadIssue::TokenFormatInvalid)),
+            None => (String::new(), Some(LoadIssue::TokenDecryptFailed)),
+        };
+    }
+    if looks_like_github_token(raw) {
+        return (raw.to_string(), None);
+    }
+    (String::new(), Some(LoadIssue::TokenFormatInvalid))
+}
+
 #[cfg(windows)]
 fn encrypt_token(plain: &str) -> Option<String> {
     use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
@@ -288,10 +394,16 @@ fn encrypt_token(plain: &str) -> Option<String> {
 
 #[cfg(windows)]
 fn decrypt_token(enc: &str) -> Option<String> {
+    let hex_part = enc.strip_prefix(DPAPI_PREFIX)?;
+    decrypt_hex(hex_part)
+}
+
+/// 解密裸 DPAPI 十六进制（无前缀；`diagnose_token` 的历史形态自愈路径）
+#[cfg(windows)]
+fn decrypt_hex(hex_part: &str) -> Option<String> {
     use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
 
-    let hex_part = enc.strip_prefix(DPAPI_PREFIX)?;
     let data = hex_decode(hex_part)?;
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
@@ -326,6 +438,12 @@ fn decrypt_token(enc: &str) -> Option<String> {
     enc.strip_prefix(DPAPI_PREFIX).map(|_| String::new())
 }
 
+/// 非 Windows：没有 DPAPI，裸十六进制一律解不开
+#[cfg(not(windows))]
+fn decrypt_hex(_hex_part: &str) -> Option<String> {
+    None
+}
+
 /// 小端十六进制编码（不引入外部依赖）
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -350,4 +468,106 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         out.push(((hi << 4) | lo) as u8);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{diagnose_token, looks_like_github_token, looks_like_legacy_dpapi_hex};
+    use super::{LoadIssue, DPAPI_PREFIX};
+
+    #[test]
+    fn test_looks_like_github_token_accepts_real_shapes() {
+        // 经典 PAT：ghp_ + 36 位
+        assert!(looks_like_github_token(&format!("ghp_{}", "a".repeat(36))));
+        // 细粒度 PAT
+        assert!(looks_like_github_token(&format!(
+            "github_pat_{}",
+            "B1_".repeat(10)
+        )));
+        // oauth / app token
+        assert!(looks_like_github_token(&format!("gho_{}", "c".repeat(36))));
+        // 旧式 40 位十六进制
+        let legacy = "0123456789abcdef".repeat(3);
+        assert!(looks_like_github_token(&legacy[..40]));
+    }
+
+    #[test]
+    fn test_looks_like_github_token_rejects_junk() {
+        assert!(!looks_like_github_token(""));
+        assert!(!looks_like_github_token("   "));
+        // 实测事故值：30284 字符裸 DPAPI 十六进制（不是 token）
+        let junk = format!("01000000{}", "ab".repeat(15138));
+        assert!(junk.len() > 20000);
+        assert!(!looks_like_github_token(&junk), "超长脏值必须被拒");
+        // 带空白的 token
+        assert!(!looks_like_github_token("ghp_ aaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        // 前缀对但太短
+        assert!(!looks_like_github_token("ghp_short"));
+        // 纯中文明文
+        assert!(!looks_like_github_token("我的令牌"));
+    }
+
+    #[test]
+    fn test_looks_like_legacy_dpapi_hex() {
+        // 事故形态：01000000 开头、偶长、全十六进制
+        let junk = format!("01000000{}", "ab".repeat(100));
+        assert!(looks_like_legacy_dpapi_hex(&junk));
+        // 非 01000000 开头（普通明文）不算
+        assert!(!looks_like_legacy_dpapi_hex(&"ab".repeat(100)));
+        // 太短不算
+        assert!(!looks_like_legacy_dpapi_hex("01000000ff"));
+        // 奇数长度不算
+        assert!(!looks_like_legacy_dpapi_hex(&format!("01000000{}", "a".repeat(99))));
+        // 含非十六进制字符不算
+        assert!(!looks_like_legacy_dpapi_hex(&format!("01000000{}", "zz".repeat(40))));
+    }
+
+    #[test]
+    fn test_diagnose_token_passes_through_valid_plaintext() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let (value, issue) = diagnose_token(&token);
+        assert_eq!(value, token, "合法明文必须原样保留");
+        assert!(issue.is_none(), "合法明文不应报问题");
+    }
+
+    #[test]
+    fn test_diagnose_token_clears_invalid_value() {
+        // 非 hex、非 token 的长串：两个平台都判「格式非法」
+        let junk = "我的令牌".repeat(50);
+        let (value, issue) = diagnose_token(&junk);
+        assert!(value.is_empty(), "非法值必须被丢弃（绝不能发给 GitHub）");
+        assert_eq!(issue, Some(LoadIssue::TokenFormatInvalid));
+    }
+
+    #[test]
+    fn test_diagnose_token_clears_unreadable_ciphertext() {
+        // 伪造的 dpapi1: 密文：解不开 → 置空并报「解密失败」（可能是换了用户/机器）
+        let fake = format!("{DPAPI_PREFIX}{}", "ab".repeat(80));
+        let (value, issue) = diagnose_token(&fake);
+        assert!(value.is_empty(), "解不开的密文必须置空，不能当明文用");
+        assert_eq!(issue, Some(LoadIssue::TokenDecryptFailed));
+    }
+
+    #[test]
+    fn test_diagnose_token_handles_legacy_hex() {
+        // 裸 DPAPI 十六进制：能解开就用，解不开就清（两平台结果不同，只断言"不会当明文用"）
+        let legacy = format!("01000000{}", "ab".repeat(100));
+        let (value, issue) = diagnose_token(&legacy);
+        assert!(
+            !value.starts_with("01000000"),
+            "裸密文绝不能被当成 token 明文使用"
+        );
+        assert!(issue.is_some(), "裸密文形态必须告知用户");
+    }
+
+    #[test]
+    fn test_effective_node_version_uses_config_then_default() {
+        use super::AppConfig;
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.effective_node_version(), crate::core::toolchain::NODE_VERSION);
+        cfg.node_version = "24.22.3".to_string();
+        assert_eq!(cfg.effective_node_version(), "v24.22.3", "无 v 前缀要补上");
+        cfg.node_version = "v26.13.1".to_string();
+        assert_eq!(cfg.effective_node_version(), "v26.13.1");
+    }
 }

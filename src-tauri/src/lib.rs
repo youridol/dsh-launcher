@@ -18,6 +18,9 @@ use tauri::Manager;
 pub struct AppState {
     pub logger: Arc<Logger>,
     pub process: Arc<ProcessManager>,
+    /// 安装任务槽位（BUG：安装无法中断）：全局唯一，`install_version` 占用、
+    /// `cancel_install` 置位并杀进程树。
+    pub installs: Arc<crate::core::install_task::InstallTasks>,
 }
 
 /// 打开内嵌 Web GUI 窗口（桌面快捷方式 --web-gui / 自动打开 / 前端"内嵌打开"命令调用）
@@ -206,6 +209,7 @@ pub fn run() {
         .manage(AppState {
             logger: Arc::clone(&logger),
             process: Arc::clone(&process),
+            installs: crate::core::install_task::InstallTasks::new(),
         })
         .setup({
             let process = Arc::clone(&process);
@@ -357,7 +361,9 @@ pub fn run() {
             commands::config::set_endpoint,
             commands::config::set_mirrors,
             commands::config::set_github_token,
+            commands::config::clear_github_token,
             commands::config::set_switches,
+            commands::config::set_node_version,
             commands::toolchain::detect_toolchain,
             commands::toolchain::install_toolchain,
             commands::toolchain::uninstall_toolchain,
@@ -366,6 +372,7 @@ pub fn run() {
             commands::version::list_versions,
             commands::version::get_installed_version,
             commands::version::install_version,
+            commands::version::cancel_install,
             commands::version::get_install_paths,
             commands::version::uninstall,
             commands::logs::list_logs,

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.9.21] - 2026-12-12
+
+### 变更（修「无法卸载 Node / 无法升级 Node 版本」）
+
+- **无法卸载**：真实 Node 在 `D:\Program Files\nodejs`（外部安装），启动器的 `toolchain\node` 根本不存在；旧实现无条件删那个空目录并返回成功，日志是「Node 目录不存在，跳过删除」，用户看到的就是点了没用。现在按归属判定（`core::toolchain::{NodeOwner, node_owner, plan_uninstall_node}`）：内置副本可删；**外部安装明确拒绝**并给出「重装/升级 或 设置→应用里卸载外部 Node」两条做法；都没有则幂等成功。拒绝发生在停 dsh 之前（不白停）。
+- **无法升级**：界面只给"未就绪"的项显示安装按钮，Node 已就绪时**没有任何升级入口**；且旧 `node_dir_injection` 在"系统 PATH 已有 node"时不注入，导致装了内置副本也永远解析到旧版本。现在：Node 已就绪也显示「重装/升级」；内置副本存在时**始终前缀注入**到子进程 PATH（Windows 系统 PATH 永远排在用户 PATH 前，只有进程内注入能翻盘）；Node 版本探测、dsh 引擎闸门统一走 `toolchain::effective_node_version()`（内置优先），再也不出现"装了 24.22.3、闸门仍读 24.12.0"。
+- `ToolchainItem` 增 `managed` / `path` 两个字段（前端显示「启动器安装 / 外部安装」与真实路径），`contract_types_test` 同步。
+
+## [0.9.20] - 2026-12-12
+
+### 变更（修四个 BUG：GitHub 通道 / 中断安装 / 清空 Token / 装 0.3.0-alpha.1）
+
+- **GitHub 通道取不到版本**：根因是配置里躺着一条 30284 字符的脏值（无 `dpapi1:` 前缀的裸 DPAPI 十六进制），旧实现当明文塞进 git 认证头 → `invalid credentials` / `431`。现改为：`core::config::diagnose_token` 识别裸密文并解密，解不开或非 Token 形态一律置空并落日志；git 认证从 `bearer` 改为 GitHub 只认的 `basic`（`x-access-token:<PAT>` base64）；认证被拒时自动匿名重试一次（公开仓库不需要 token）。
+- **无法清空 GitHub Token**：新增 IPC `clear_github_token` + 设置面板「清空 Token」（两步确认）；`set_github_token("")` 保持「不修改」语义不再有歧义。保存前先校验形态，再用一次 `git ls-remote` 让 GitHub 判定有效性（离线不阻断，如实提示）。
+- **安装无法中断**：新增 `core::install_task`（全局单槽位 + 取消令牌 + RAII 释放），`core::stream` / `core::command` 全部支持取消（置位后 200ms 内杀进程树），新增 IPC `cancel_install` 与进度阶段 `cancelled`，版本面板加「中断安装」按钮。
+- **装不到 0.3.0-alpha.1**：两处真因——该版本要求 `Node ^24.22.3 || >=26.13.1`（本机 24.12.0 只得到 `EBADENGINE` 警告，装完即崩）；npm 通道装完不收敛 profile，`package.json` 已 pin 0.3.0-alpha.1 而 `node_modules` 仍是 0.2.3-alpha.4 → 插件不兼容、必需插件未激活、`ExitStatus(1)`。新增 `core::runtime_install`：装前 Node 引擎闸门（先判后停 dsh，装不了不白停）、装后 profile 官方插件对齐（`dsh plugin add`）+ 收敛（`dsh plugin install`）+ 校验（不一致直接报错）。
+- 工具链 Node 版本不再写死：新增配置 `node_version` + IPC `set_node_version`，工具链面板可填版本并保存。
+
 ## [0.9.19] - 2026-12-07
 
 ### 变更

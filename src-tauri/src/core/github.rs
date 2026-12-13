@@ -13,8 +13,9 @@
 use crate::core::command;
 use crate::core::config::AppConfig;
 use crate::core::events::InstallPhase;
+use crate::core::install_task::CancelToken;
 use crate::core::logging::{LogLevel, Logger};
-use crate::core::stream;
+use crate::core::stream::{self, StreamHooks};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,20 +64,95 @@ fn resolve_git_exe() -> Option<std::path::PathBuf> {
     None
 }
 
-/// 若配置了 GitHub Token，通过**环境变量**注入 git 认证
-/// （`GIT_CONFIG_COUNT/GIT_CONFIG_KEY_0/GIT_CONFIG_VALUE_0`），避免 PAT 出现在
-/// 子进程命令行/日志（审计修复 2.4）。未配置则无操作。
+/// 由 token 构造 git 认证头；token 形态不合格返回 None（绝不把脏值发出去）。
+///
+/// **必须是 `basic`**：GitHub 的 git smart-HTTP 端点只认 Basic 认证
+/// （`x-access-token:<PAT>` 的 base64）。旧实现用 `bearer`，实测得到
+/// `remote: invalid credentials` / `Authentication failed`，整条 GitHub 通道报废。
+fn git_auth_header_for(token: &str) -> Option<String> {
+    let token = token.trim();
+    if !crate::core::config::looks_like_github_token(token) {
+        return None;
+    }
+    let encoded = base64_encode(format!("x-access-token:{token}").as_bytes());
+    Some(format!("AUTHORIZATION: basic {encoded}"))
+}
+
+/// 从配置读取 token 并注入 git 认证（环境变量传入，PAT 不出现在命令行/日志）。
+///
 /// 注：该注入方式要求 git ≥ 2.31（2021-03 发布）；更低版本 git 会忽略这些
 /// 环境变量、退化为匿名访问（不影响公开仓库）。
-fn apply_git_auth(cmd: &mut std::process::Command) {
-    let cfg = AppConfig::load();
-    let token = cfg.github_token.trim();
-    if token.is_empty() {
+fn apply_git_auth_with(cmd: &mut std::process::Command, token: Option<&str>) {
+    let Some(header) = token.and_then(git_auth_header_for) else {
         return;
-    }
+    };
     cmd.env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "http.extraheader")
-        .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: bearer {token}"));
+        .env("GIT_CONFIG_VALUE_0", header);
+}
+
+/// 用配置里的 token 注入认证（空/非法则匿名）
+fn apply_git_auth(cmd: &mut std::process::Command) {
+    let token = AppConfig::load().github_token;
+    apply_git_auth_with(cmd, Some(token.as_str()));
+}
+
+/// 只读 base64 编码（标准字母表 + `=` 填充，不引第三方依赖）
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// git 输出是否是「认证被拒」类错误（据此决定要不要降级为匿名访问）
+fn looks_like_auth_failure(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    [
+        "invalid credentials",
+        "authentication failed",
+        "returned error: 401",
+        "returned error: 403",
+        "returned error: 431",
+        "terminal prompts disabled",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle))
+}
+
+/// 配置里是否真的有可用 token（形态合格才算）
+fn has_usable_token() -> bool {
+    let token = AppConfig::load().github_token;
+    git_auth_header_for(&token).is_some()
+}
+
+/// dsh 仓库的 HTTPS 地址（按镜像配置重写）
+fn dsh_repo_url() -> String {
+    let mirror = AppConfig::load().github_mirror;
+    let base = if mirror.trim().is_empty() {
+        "https://github.com".to_string()
+    } else {
+        mirror.trim_end_matches('/').to_string()
+    };
+    format!("{base}/{REPO}.git")
 }
 
 /// 为**任意仓库**构造已配好 git 可执行、Token 与镜像语义的 clone 命令（ADR-0008）。
@@ -153,38 +229,104 @@ pub fn github_installed() -> bool {
 /// - 镜像源通过仓库 URL 前缀生效（git 协议路径）；失败时返回带原因的 Err。
 /// （历史曾计划 curl API 兜底路径，已废弃——2026 审计修正注释与实现一致。）
 pub fn list_releases() -> Result<Vec<String>, String> {
-    let cfg = AppConfig::load();
-    let repo_url = if cfg.github_mirror.is_empty() {
-        format!("https://github.com/{REPO}.git")
-    } else {
-        format!("{}/{}.git", cfg.github_mirror.trim_end_matches('/'), REPO)
-    };
+    let repo_url = dsh_repo_url();
 
     // 主路径：git ls-remote --tags（不受 GitHub API 限流影响）
-    // 配置了 Token 时通过环境变量注入认证头（防限流 / 私有仓库，见 apply_git_auth）
-    let mut cmd = git_command()?;
-    apply_git_auth(&mut cmd);
-    cmd.args(["ls-remote", "--tags", &repo_url]);
-    // v0.4.13（审计修复 2.8）：网络查询加超时（此前无任何超时，网络黑洞会永久挂起）
-    let out = command::run_with_timeout(cmd, std::time::Duration::from_secs(90))
-        .map_err(|e| format!("git ls-remote 执行失败: {e}"))?;
-    if out.status.success() {
-        let text = crate::core::text::decode(&out.stdout);
-        let versions = parse_tags_from_ls_remote(&text);
-        if !versions.is_empty() {
+    // 配置了 Token 时通过环境变量注入认证头（防限流 / 私有仓库，见 apply_git_auth）；
+    // 认证被拒时**自动降级为匿名访问重试一次**——公开仓库不需要 token，
+    // 一个过期/错误的 token 不该让整条 GitHub 通道不可用（实测事故形态）。
+    let mut last_error = String::new();
+    for use_auth in auth_attempts() {
+        let mut cmd = git_command()?;
+        if use_auth {
+            apply_git_auth(&mut cmd);
+        }
+        cmd.args(["ls-remote", "--tags", &repo_url]);
+        // v0.4.13（审计修复 2.8）：网络查询加超时（此前无任何超时，网络黑洞会永久挂起）
+        let out = match command::run_with_timeout(cmd, std::time::Duration::from_secs(90)) {
+            Ok(out) => out,
+            Err(e) => {
+                last_error = format!("git ls-remote 执行失败: {e}");
+                continue;
+            }
+        };
+        if out.status.success() {
+            let text = crate::core::text::decode(&out.stdout);
+            let versions = parse_tags_from_ls_remote(&text);
+            // ls-remote 成功但无 tag → 仓库无发布，明确提示
             return Ok(versions);
         }
-        // ls-remote 成功但无 tag → 仓库无发布，明确提示
-        return Ok(Vec::new());
+        let stderr = crate::core::text::decode(&out.stderr).trim().to_string();
+        last_error = if stderr.is_empty() {
+            format!(
+                "git ls-remote 失败（退出码 {}）",
+                out.status.code().unwrap_or(-1)
+            )
+        } else {
+            stderr
+        };
+        if use_auth && looks_like_auth_failure(&last_error) {
+            // 下一轮将匿名重试，这里只记录原因
+            continue;
+        }
     }
-    // git 路径失败（镜像不支持 git 协议等）→ 兜底走 API，并给出诊断信息
-    let stderr = crate::core::text::decode(&out.stderr).trim().to_string();
-    let hint = if stderr.is_empty() {
-        format!("git ls-remote 失败（退出码 {})", out.status.code().unwrap_or(-1))
+    Err(format!("查询 GitHub releases 失败: {last_error}"))
+}
+
+/// 认证尝试序列：有可用 token 时先带认证，再匿名兜底；否则只匿名一次。
+fn auth_attempts() -> Vec<bool> {
+    if has_usable_token() {
+        vec![true, false]
     } else {
-        stderr
+        vec![false]
+    }
+}
+
+/// token 探测结果（保存 Token 时的在线校验用）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenProbe {
+    /// GitHub 认可该 token
+    Valid,
+    /// GitHub 明确拒绝（过期/无权限/形态不对）
+    Invalid(String),
+    /// 连不上 GitHub，无法判断（此时不阻��保存）
+    Unreachable(String),
+}
+
+/// 用一次真实的 `git ls-remote` 探测 token 是否被 GitHub 接受。
+///
+/// 为什么不用 REST API（`/user`）：token 若放进命令行会出现在进程列表，放进 curl
+/// 配置文件又要落盘；而 git 的 `http.extraheader` 走环境变量，不落盘不落命令行。
+pub fn probe_token(token: &str) -> TokenProbe {
+    if git_auth_header_for(token).is_none() {
+        return TokenProbe::Invalid("Token 形态不对（应为 ghp_… / github_pat_… 等）".to_string());
+    }
+    let mut cmd = match git_command() {
+        Ok(cmd) => cmd,
+        Err(e) => return TokenProbe::Unreachable(e),
     };
-    Err(format!("查询 GitHub releases 失败: {hint}"))
+    apply_git_auth_with(&mut cmd, Some(token));
+    cmd.args(["ls-remote", "--heads", &dsh_repo_url(), "HEAD"]);
+    match command::run_with_timeout(cmd, std::time::Duration::from_secs(30)) {
+        Ok(out) if out.status.success() => TokenProbe::Valid,
+        Ok(out) => {
+            let stderr = crate::core::text::decode(&out.stderr).trim().to_string();
+            if looks_like_auth_failure(&stderr) {
+                TokenProbe::Invalid(if stderr.is_empty() {
+                    "GitHub 拒绝该 Token".to_string()
+                } else {
+                    stderr
+                })
+            } else {
+                TokenProbe::Unreachable(if stderr.is_empty() {
+                    format!("退出码 {}", out.status.code().unwrap_or(-1))
+                } else {
+                    stderr
+                })
+            }
+        }
+        Err(e) => TokenProbe::Unreachable(e.to_string()),
+    }
 }
 
 /// 查询远端引用的 sha（`git ls-remote <repo> <ref>`）。
@@ -199,27 +341,36 @@ pub fn ls_remote_ref(repo_url: &str, reference: &str) -> Result<Option<String>, 
     } else {
         reference.trim()
     };
-    let mut cmd = git_command()?;
-    apply_git_auth(&mut cmd);
-    cmd.args(["ls-remote", repo_url, reference]);
-    let out = command::run_with_timeout(cmd, std::time::Duration::from_secs(90))
-        .map_err(|e| format!("git ls-remote 执行失败: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git ls-remote 失败: {}",
-            crate::core::text::decode(&out.stderr).trim()
-        ));
-    }
-    let text = crate::core::text::decode(&out.stdout);
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        if let (Some(sha), Some(_name)) = (parts.next(), parts.next()) {
-            if sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Ok(Some(sha.to_string()));
+    let mut last_error = String::new();
+    for use_auth in auth_attempts() {
+        let mut cmd = git_command()?;
+        if use_auth {
+            apply_git_auth(&mut cmd);
+        }
+        cmd.args(["ls-remote", repo_url, reference]);
+        let out = match command::run_with_timeout(cmd, std::time::Duration::from_secs(90)) {
+            Ok(out) => out,
+            Err(e) => {
+                last_error = format!("git ls-remote 执行失败: {e}");
+                continue;
+            }
+        };
+        if !out.status.success() {
+            last_error = crate::core::text::decode(&out.stderr).trim().to_string();
+            continue;
+        }
+        let text = crate::core::text::decode(&out.stdout);
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(sha), Some(_name)) = (parts.next(), parts.next()) {
+                if sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Ok(Some(sha.to_string()));
+                }
             }
         }
+        return Ok(None);
     }
-    Ok(None)
+    Err(format!("git ls-remote 失败: {last_error}"))
 }
 
 /// 从 `git ls-remote --tags` 输出解析 tag 列表（去重、去 ^{} 剥离、降序）
@@ -348,6 +499,7 @@ fn cmp_pre_ids(a: &[PreId], b: &[PreId]) -> std::cmp::Ordering {
 pub fn install_version(
     version: &str,
     logger: &Arc<Logger>,
+    cancel: Option<CancelToken>,
 ) -> Result<String, String> {
     let cfg = AppConfig::load();
     // 注意：GitHub release tag 命名形如 `dsh-v0.1.2-alpha.1`（带 dsh- 前缀）。
@@ -400,7 +552,8 @@ pub fn install_version(
             &clone_url,
             &dest.to_string_lossy(),
         ]);
-        stream::run_streamed(logger, c, LogLevel::Info, LogLevel::Warn, Some(cb))
+        let hooks = stream_hooks(&cancel);
+        stream::run_streamed_with(logger, c, LogLevel::Info, LogLevel::Warn, Some(cb), hooks)
             .map_err(|e| format!("git clone 失败: {e}"))?;
     }
     logger.progress("github", InstallPhase::Download, 100, "源码克隆完成");
@@ -433,13 +586,14 @@ pub fn install_version(
         pnpm_install_args.push(reg);
     }
     pnpm_install_args.push("install".to_string());
-    stream::run_cmd_script(
+    stream::run_cmd_script_with(
         logger,
         "pnpm",
         &pnpm_install_args,
         Some(&dest),
         LogLevel::Info,
         Some(cb_install),
+        stream_hooks(&cancel),
     )
     .map_err(|e| format!("pnpm install 失败: {e}"))?;
     logger.progress("github", InstallPhase::Install, 100, "依赖安装完成");
@@ -461,13 +615,14 @@ pub fn install_version(
             logger.progress("github", InstallPhase::Build, s, "正在构建…");
         })
     };
-    stream::run_cmd_script(
+    stream::run_cmd_script_with(
         logger,
         "pnpm",
         &["run".to_string(), "build".to_string()],
         Some(&dest),
         LogLevel::Info,
         Some(cb_build),
+        stream_hooks(&cancel),
     )
     .map_err(|e| format!("pnpm build 失败: {e}"))?;
     logger.progress("github", InstallPhase::Build, 100, "构建完成");
@@ -491,40 +646,16 @@ pub fn install_version(
     // pending 并自动重启。
     logger.info("安装后收敛 profile（dsh plugin install，对账依赖与 bundles）…");
     logger.progress("github", InstallPhase::Install, 95, "收敛 profile…");
-    let converge_args = vec![
-        "plugin".to_string(),
-        "--profile".to_string(),
-        crate::core::dshhome::MANAGED_PROFILE.to_string(),
-        "install".to_string(),
-    ];
-    match crate::core::profile::run_dsh(&converge_args, crate::core::profile::MUTATION_TIMEOUT) {
-        Ok(out) if out.status.success() => {
-            logger.info("profile 收敛完成");
+    // 收敛失败只告警不阻断（与旧行为一致）：dsh 本体已构建成功，registry 抖动
+    // 不该让整次安装失败；启动健康审查会兜底检出 pending 条目。
+    if let Err(error) = crate::core::runtime_install::converge_profile(logger, cancel.as_ref()) {
+        if is_cancelled(&cancel) {
+            logger.progress("github", InstallPhase::Cancelled, 0, "安装已中断");
+            return Err("安装已中断（未完成）".to_string());
         }
-        Ok(out) => {
-            let stderr = crate::core::text::decode(&out.stderr);
-            let tail: String = stderr
-                .lines()
-                .rev()
-                .take(8)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
-            logger.warn(&format!(
-                "profile 收敛未成功（退出码 {}），继续安装流程；若启动后功能缺失请查看日志。{}",
-                out.status.code().unwrap_or(-1),
-                if tail.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!("\nstderr 尾部:\n{tail}")
-                }
-            ));
-        }
-        Err(e) => {
-            logger.warn(&format!("profile 收敛执行失败（继续安装流程）: {}", e.message));
-        }
+        logger.warn(&format!(
+            "profile 收敛未成功（继续安装流程；若启动后功能缺失请查看日志）: {error}"
+        ));
     }
 
     // v0.2.3：创建全局 dsh shim（加入 npm 全局 bin 目录），
@@ -534,6 +665,19 @@ pub fn install_version(
     logger.progress("github", InstallPhase::Done, 100, "安装完成");
 
     Ok(format!("GitHub 通道 {version} 构建完成，位于 {}", dest.display()))
+}
+
+/// 把可选取消令牌转成流式执行钩子（None = 不可中断，保持旧行为）
+fn stream_hooks(cancel: &Option<CancelToken>) -> StreamHooks {
+    match cancel {
+        Some(token) => StreamHooks::with_cancel(token.clone()),
+        None => StreamHooks::default(),
+    }
+}
+
+/// 是否已被用户取消
+fn is_cancelled(cancel: &Option<CancelToken>) -> bool {
+    cancel.as_ref().map(|t| t.is_cancelled()).unwrap_or(false)
 }
 
 /// 在 npm 全局 bin 目录创建 dsh.cmd shim，指向 GitHub 安装目录内的 `pnpm dsh`。
@@ -805,7 +949,68 @@ mod tests {
     use super::parse_git_percent;
     use super::parse_tags_from_ls_remote;
     use super::shim_content_is_ours;
+    use super::{base64_encode, git_auth_header_for, looks_like_auth_failure};
     use std::fs;
+
+    /// 认证头编码必须是 GitHub 认的 Basic 形态（BUG：GitHub 通道取不到版本）
+    ///
+    /// 期望值由 PowerShell `[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(...))`
+    /// 实测得出，不是"看着像"。
+    #[test]
+    fn test_git_auth_header_uses_basic_base64() {
+        // 三种填充长度都覆盖（无填充 / 1 个 = / 2 个 =）
+        assert_eq!(
+            base64_encode(b"x-access-token:a"),
+            "eC1hY2Nlc3MtdG9rZW46YQ=="
+        );
+        assert_eq!(
+            base64_encode(b"x-access-token:ab"),
+            "eC1hY2Nlc3MtdG9rZW46YWI="
+        );
+        assert_eq!(
+            base64_encode(b"x-access-token:ghp_abcdefghijklmnopqrstuvwxyz0123"),
+            "eC1hY2Nlc3MtdG9rZW46Z2hwX2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6MDEyMw=="
+        );
+
+        let header = git_auth_header_for("ghp_abcdefghijklmnopqrstuvwxyz0123")
+            .expect("合法 PAT 必须产出认证头");
+        assert!(
+            header.starts_with("AUTHORIZATION: basic "),
+            "GitHub 的 git 端点只认 basic（旧实现用 bearer 直接被拒）: {header}"
+        );
+    }
+
+    /// 反向哨兵：脏值绝不能进认证头（实测事故：30KB 脏值 → invalid credentials / 431）
+    #[test]
+    fn test_git_auth_header_rejects_junk() {
+        let junk = format!("01000000{}", "ab".repeat(15138));
+        assert!(junk.len() > 20000);
+        assert!(
+            git_auth_header_for(&junk).is_none(),
+            "超长脏值必须被拦住，否则 GitHub 返回 431"
+        );
+        assert!(git_auth_header_for("").is_none());
+        assert!(git_auth_header_for("我的令牌").is_none());
+        assert!(git_auth_header_for("ghp_short").is_none());
+    }
+
+    /// 认证失败识别：只认真正的"被拒"信号，网络错误不能误判成 token 坏了
+    #[test]
+    fn test_looks_like_auth_failure() {
+        assert!(looks_like_auth_failure("remote: invalid credentials"));
+        assert!(looks_like_auth_failure(
+            "fatal: Authentication failed for 'https://github.com/x/y.git/'"
+        ));
+        assert!(looks_like_auth_failure("The requested URL returned error: 431"));
+        assert!(looks_like_auth_failure("The requested URL returned error: 401"));
+        // 网络类失败不是认证问题（不能据此把 token 当成坏的）
+        assert!(!looks_like_auth_failure(
+            "fatal: unable to access 'https://github.com/x/y.git/': Recv failure: Connection was reset"
+        ));
+        assert!(!looks_like_auth_failure(
+            "fatal: unable to access '...': Failed to connect to github.com:443"
+        ));
+    }
 
     #[test]
     fn test_parse_git_percent() {

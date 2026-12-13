@@ -37,6 +37,10 @@ export interface ToolchainItem {
   installedVersion: string | null;
   required: string;
   state: string;
+  /** 是否由启动器自己安装并管理（false = 外部安装，"卸载"删不掉） */
+  managed: boolean;
+  /** 实际生效的路径（空 = 未安装） */
+  path: string;
 }
 
 /** 可用 dsh 版本（对应 Rust DshVersion） */
@@ -161,6 +165,16 @@ export function installVersion(channel: string, version: string): Promise<string
   return invoke("install_version", { channel, version });
 }
 
+/**
+ * 中断当前安装任务（BUG：安装无法中断）
+ *
+ * 立刻返回；后端在 200ms 内杀进程树，`installVersion` 会以
+ * "安装已中断（未完成）" 失败返回。返回 false = 没有正在跑的任务。
+ */
+export function cancelInstall(): Promise<boolean> {
+  return invoke("cancel_install");
+}
+
 /** 卸载 dsh */
 export function uninstallDsh(): Promise<string> {
   return invoke("uninstall");
@@ -184,7 +198,11 @@ export interface AppConfig {
   githubMirror: string;
   /** v0.4.13：Rust 不再回传明文 token，只回传是否已设置 */
   githubTokenSet: boolean;
+  /** 已设置的 Token 形态是否合法（false 表示躺着一条不能用的脏值） */
+  githubTokenValid: boolean;
   nodeMirror: string;
+  /** 工具链要安装的 Node 版本（空 = 内置默认） */
+  nodeVersion: string;
   closeExits: boolean;
   minimizeToTray: boolean;
   keepDshOnExit: boolean;
@@ -225,6 +243,16 @@ export function setMirrors(opts: {
 /** 保存 GitHub Token（防 API 限流 / git 认证增强） */
 export function setGithubToken(token: string): Promise<void> {
   return invoke("set_github_token", { token });
+}
+
+/** 清空 GitHub Token（空串保存 = "不修改"，清空必须走这个独立命令） */
+export function clearGithubToken(): Promise<void> {
+  return invoke("clear_github_token");
+}
+
+/** 设置工具链要安装的 Node 版本（空串 = 内置默认） */
+export function setNodeVersion(version: string): Promise<void> {
+  return invoke("set_node_version", { version });
 }
 
 /** 保存滑动开关 */

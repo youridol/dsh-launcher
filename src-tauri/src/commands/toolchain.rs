@@ -36,6 +36,10 @@ pub struct ToolchainItem {
     pub installed_version: Option<String>,
     pub required: &'static str,
     pub state: &'static str,
+    /// 是否由启动器自己安装并管理（决定"卸载"能不能真的删掉）
+    pub managed: bool,
+    /// 实际生效的可执行文件/目录路径（空 = 未安装）；用于告诉用户"用的是哪一份"
+    pub path: String,
 }
 
 /// 批量操作结果（一条工具链一个子结果）
@@ -106,6 +110,17 @@ pub async fn uninstall_toolchain(
     let logger = Arc::clone(&state.logger);
     let process = std::sync::Arc::clone(&state.process);
     tauri::async_runtime::spawn_blocking(move || {
+        // 先判归属再动手：外部安装的 Node 删不掉，此时**不要**先把 dsh 停掉
+        // （BUG：无法卸载 Node —— 旧实现先停 dsh 再删一个不存在的目录，白停一次还报成功）。
+        if name == "node" {
+            // 决策与执行分离：外部安装一律在这里就拒绝（不先停 dsh、不动任何目录）
+            if let Err(message) =
+                core_toolchain::plan_uninstall_node(&core_toolchain::node_owner())
+            {
+                logger.warn(&message);
+                return Err(message);
+            }
+        }
         // 卸载 Node 前先优雅停止 dsh（dsh 进程可能正用 node_dir 的 node.exe/pnpm，
         // 占用会导致目录删除失败）
         if name == "node" {
@@ -373,12 +388,39 @@ fn tri_state(ver: &Option<String>, meets: fn(&str) -> bool) -> &'static str {
 }
 
 fn detect_node() -> ToolchainItem {
-    let ver = run_cmd("node", &["--version"]);
+    // BUG 修复（无法卸载 / 升级不生效）：版本与归属都取"启动器真正会用哪一份"，
+    // 而不是盲跑 PATH 上的 node。否则会出现「显示 v24.12.0（外部）、却以为内置已升级」。
+    use core_toolchain::NodeOwner;
+    let ver = core_toolchain::effective_node_version();
+    let owner = core_toolchain::node_owner();
+    let (managed, path) = match &owner {
+        NodeOwner::Launcher => (true, core_toolchain::node_dir()),
+        NodeOwner::External(exe) => (false, exe.clone()),
+        NodeOwner::None => (false, PathBuf::new()),
+    };
+    // 内置副本已装但版本与配置要求不同 → mismatch（提示可点"重装/升级"）
+    let wanted = crate::core::config::AppConfig::load().effective_node_version();
+    let managed_version_skew = managed
+        && ver
+            .as_deref()
+            .map(|v| v.trim().trim_start_matches('v') != wanted.trim().trim_start_matches('v'))
+            .unwrap_or(false);
+    let state = if managed_version_skew {
+        "mismatch"
+    } else {
+        tri_state(&ver, node_meets_requirement)
+    };
     ToolchainItem {
         name: "node",
-        installed_version: ver.clone(),
+        installed_version: ver,
         required: "22.19+ / 24+",
-        state: tri_state(&ver, node_meets_requirement),
+        state,
+        managed,
+        path: if path.as_os_str().is_empty() {
+            String::new()
+        } else {
+            path.to_string_lossy().to_string()
+        },
     }
 }
 
@@ -389,6 +431,8 @@ fn detect_npm() -> ToolchainItem {
         installed_version: ver.clone(),
         required: "随 Node 提供",
         state: if ver.is_some() { "present" } else { "missing" },
+        managed: false,
+        path: String::new(),
     }
 }
 
@@ -399,6 +443,8 @@ fn detect_pnpm() -> ToolchainItem {
         installed_version: ver.clone(),
         required: "任意（源码构建必需）",
         state: if ver.is_some() { "present" } else { "missing" },
+        managed: false,
+        path: String::new(),
     }
 }
 
@@ -412,6 +458,8 @@ fn detect_git() -> ToolchainItem {
         installed_version: ver.clone(),
         required: "2.26+",
         state: tri_state(&ver, git_meets_requirement),
+        managed: false,
+        path: String::new(),
     }
 }
 
@@ -454,6 +502,8 @@ fn detect_python() -> ToolchainItem {
         installed_version: ver.clone(),
         required: "3.10+（可选，SDK 用）",
         state: tri_state(&ver, python_meets_requirement),
+        managed: false,
+        path: String::new(),
     }
 }
 

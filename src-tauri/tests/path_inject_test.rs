@@ -15,9 +15,14 @@
 //!
 //! ## 隔离
 //!
-//! `inject_node_path_into` 的决策依赖 `node_dir_injection()`：仅当「系统 PATH 无 node」
-//! 且「用户级 node_dir 存在 node.exe」时才注入。测试通过把 `LOCALAPPDATA` 指向临时目录
-//! 来构造"已安装用户级 Node"的事实，从而让注入路径**确定性地生效**，不依赖开发机的 PATH。
+//! `inject_node_path_into` 的决策依赖 `node_dir_injection()`：**只要启动器自己装了
+//! Node（内置副本存在 node.exe）就必须注入并排在 PATH 最前**。
+//!
+//! 为什么改（v0.9.21，修「升级 Node 不生效」）：旧策略是「系统 PATH 已有 node 就不注入」，
+//! 于是用户装好内置 24.22.3、系统里还留着 24.12.0 时，dsh 永远解析到旧版本。
+//! Windows 的系统 PATH 永远排在用户 PATH 之前，只有进程内前缀注入能翻盘。
+//! 本文件用 `LOCALAPPDATA` 指向临时目录来构造"内置副本存在/不存在"两种事实，
+//! 双向锁住这条策略（含反向哨兵：没内置副本时不得改写 PATH）。
 
 use dsh_launcher_lib::core::pathutil;
 use std::path::PathBuf;
@@ -154,23 +159,39 @@ fn inject_node_path_into_是幂等的_不产生重复条目() {
     );
 }
 
+/// 关键路径（BUG：升级 Node 不生效）：**系统里已经有 node 也要注入内置副本**，
+/// 且必须排在 PATH 最前，否则 dsh 永远用旧版本。
 #[test]
-fn 系统已有_node_时不注入_以免污染用户环境() {
-    let sandbox = Sandbox::new("no-inject");
+fn 内置副本存在时必须注入_即便系统已有_node() {
+    let sandbox = Sandbox::new("prefer-managed");
     sandbox.install_fake_node();
-    // 保留真实 PATH（本机通常已含 node）→ 若系统确有 node，则生产函数必须返回 None
-    if pathutil::node_in_system_path() {
-        assert!(
-            pathutil::node_dir_injection().is_none(),
-            "系统 PATH 已有 node 时不得再注入用户级目录"
-        );
-        let mut cmd = Command::new("npm");
-        pathutil::inject_node_path_into(&mut cmd);
-        assert!(
-            injected_path(&cmd).is_none(),
-            "无需注入时不得改写子进程 PATH"
-        );
-    }
+    // 故意保留真实 PATH（本机已有 node）：这正是"看起来升级没用"的场景
+    let expected = pathutil::node_dir_injection()
+        .expect("内置副本存在时必须注入（否则升级不生效）");
+
+    let mut cmd = Command::new("npm");
+    pathutil::inject_node_path_into(&mut cmd);
+    let path = injected_path(&cmd).expect("必须为子进程设置 PATH");
+    assert!(
+        path.to_lowercase().starts_with(&expected.to_lowercase()),
+        "内置 Node 目录必须排在 PATH 最前（期望前缀 {expected}，实际 {path}）"
+    );
+}
+
+/// 反向哨兵：没有内置副本时**不得**改写 PATH（别把用户环境搞脏）。
+#[test]
+fn 未装内置副本时不得改写子进程_path() {
+    let _sandbox = Sandbox::new("no-managed");
+    assert!(
+        pathutil::node_dir_injection().is_none(),
+        "没有内置副本时不应要求注入"
+    );
+    let mut cmd = Command::new("npm");
+    pathutil::inject_node_path_into(&mut cmd);
+    assert!(
+        injected_path(&cmd).is_none(),
+        "没有内置副本时不得改写子进程 PATH"
+    );
 }
 
 #[test]

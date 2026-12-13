@@ -12,7 +12,9 @@
 
 use crate::core::command;
 use crate::core::github as core_github;
+use crate::core::install_task::CancelToken;
 use crate::core::logging::LogLevel;
+use crate::core::runtime_install;
 use crate::core::stream;
 use crate::AppState;
 use serde::Serialize;
@@ -140,38 +142,132 @@ pub async fn install_version(
 ) -> Result<String, String> {
     let logger = Arc::clone(&state.logger);
     let process = std::sync::Arc::clone(&state.process);
+    let installs = Arc::clone(&state.installs);
+    // 占位必须在 IPC 线程完成（早于 spawn_blocking）：第二次点击立即被拒，
+    // 不会出现两条安装流同时改全局包/源码目录。
+    let guard = installs.begin()?;
+    let cancel = guard.token();
     tauri::async_runtime::spawn_blocking(move || {
-        // 切换通道前统一优雅停止 dsh（ADR-0002：卸载/替换前必须停止，避免运行中
-        // 占用安装目录/全局包导致删除失败；装完由用户重新启动）
-        logger.info("切换通道安装前尝试停止 dsh（若有运行）…");
-        if let Err(e) = process.stop() {
-            logger.warn(&format!("停止 dsh 失败（继续安装）: {e}"));
-        }
-        let result = match channel.as_str() {
-            "npm" => {
-                // 先卸载对侧 GitHub 通道（若有），再装 npm
-                if let Err(e) = uninstall_github_channel(&logger) {
-                    logger.warn(&format!("清理 GitHub 通道失败（继续 npm 安装）: {e}"));
-                }
-                install_npm_version(&logger, &version)
-            }
-            "github" => {
-                // 先卸载对侧 npm 全局包（若有），再装 GitHub
-                if let Err(e) = uninstall_npm_global(&logger) {
-                    logger.warn(&format!("卸载 npm 全局包失败（继续 GitHub 安装）: {e}"));
-                }
-                core_github::install_version(&version, &logger)
-            }
-            other => Err(format!("未知通道: {other}")),
-        };
-        if result.is_ok() {
-            // 安装成功 → 广播版本变更（前端刷新已安装版本/通道状态）
-            crate::core::events::emit_version_changed(&app);
-        }
-        result
+        // guard 移进闭包：任务结束（成功/失败/中断/panic）才释放安装槽位
+        let _guard = guard;
+        run_install(&app, &logger, &process, &channel, &version, &cancel)
     })
     .await
     .map_err(|e| format!("任务执行失败: {e}"))?
+}
+
+/// 取消当前安装任务（BUG：安装无法中断）
+///
+/// 立刻返回（不等待进程退出）：令牌置位后执行器在 200ms 内杀进程树，
+/// 前端不必等；返回 false = 当前没有正在跑的安装任务。
+#[tauri::command]
+pub fn cancel_install(state: State<'_, AppState>) -> bool {
+    state.installs.cancel()
+}
+
+/// 安装编排（同步、在后台线程执行）
+///
+/// 顺序固定，每一步失败都有明确归属：
+/// 1. 停 dsh（ADR-0002）
+/// 2. **Node 引擎闸门**：不满足直接失败（装完也起不来，早说是本分）
+/// 3. 安装本体（npm / GitHub），全程可中断
+/// 4. profile 官方插件对齐 → 收敛 → 校验（BUG：装不上 0.3.0-alpha.1）
+/// 5. 广播版本变更
+fn run_install(
+    app: &tauri::AppHandle,
+    logger: &Arc<crate::core::logging::Logger>,
+    process: &Arc<crate::core::process::ProcessManager>,
+    channel: &str,
+    version: &str,
+    cancel: &CancelToken,
+) -> Result<String, String> {
+    if channel != "npm" && channel != "github" {
+        return Err(format!("未知通道: {channel}"));
+    }
+
+    // 1. Node 引擎闸门：两个通道都先查（engines 与通道无关，查 npm 元数据最快）。
+    //    必须排在"停 dsh"**之前**：装不了就别把用户正在用的 dsh（以及它托管的
+    //    浏览器页面）先停掉，白停一次是纯损失。
+    let engine = runtime_install::check_node_engine(version, logger);
+    if !engine.satisfied {
+        return Err(engine
+            .message
+            .unwrap_or_else(|| format!("dsh {version} 要求的 Node 版本不满足")));
+    }
+    if cancel.is_cancelled() {
+        logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
+        return Err("安装已中断（未完成）".to_string());
+    }
+
+    // 2. 切换通道前统一优雅停止 dsh（ADR-0002：卸载/替换前必须停止，避免运行中
+    //    占用安装目录/全局包导致删除失败；装完由用户重新启动）
+    logger.info("切换通道安装前尝试停止 dsh（若有运行）…");
+    if let Err(e) = process.stop() {
+        logger.warn(&format!("停止 dsh 失败（继续安装）: {e}"));
+    }
+
+    // 3. 安装本体
+    let result = match channel {
+        "npm" => {
+            // 先卸载对侧 GitHub 通道（若有），再装 npm
+            if let Err(e) = uninstall_github_channel(logger) {
+                logger.warn(&format!("清理 GitHub 通道失败（继续 npm 安装）: {e}"));
+            }
+            install_npm_version(logger, version, cancel)
+        }
+        _ => {
+            // 先卸载对侧 npm 全局包（若有），再装 GitHub
+            if let Err(e) = uninstall_npm_global(logger) {
+                logger.warn(&format!("卸载 npm 全局包失败（继续 GitHub 安装）: {e}"));
+            }
+            core_github::install_version(version, logger, Some(cancel.clone()))
+        }
+    };
+    if let Err(error) = result {
+        if cancel.is_cancelled() {
+            logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
+            logger.warn(&format!("{channel} 通道安装已被用户中断：{error}"));
+            // 中断不是完成：不广播 version://changed（避免前端误以为装好了）
+            return Err("安装已中断（未完成）".to_string());
+        }
+        return Err(error);
+    }
+    if cancel.is_cancelled() {
+        logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
+        return Err("安装已中断（未完成）".to_string());
+    }
+
+    // 4. profile 对齐：运行时换了版本，profile 里官方插件必须同版本，否则启动即崩
+    match runtime_install::align_profile_official_packages(version, logger, Some(cancel)) {
+        Ok(changed) if !changed.is_empty() => {
+            logger.info(&format!("已对齐 profile 官方插件：{}", changed.join(", ")));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            if cancel.is_cancelled() {
+                logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
+                return Err("安装已中断（未完成）".to_string());
+            }
+            logger.warn(&format!(
+                "profile 官方插件对齐失败（继续收敛，可能启动失败；详见日志）: {error}"
+            ));
+        }
+    }
+    if let Err(error) = runtime_install::converge_profile(logger, Some(cancel)) {
+        if cancel.is_cancelled() {
+            logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
+            return Err("安装已中断（未完成）".to_string());
+        }
+        logger.warn(&format!(
+            "profile 收敛未成功（继续安装流程；若启动后功能缺失请查看日志）: {error}"
+        ));
+    }
+    // 校验失败必须上抛：这种状态下 dsh 一定起不来，报"安装成功"就是骗人
+    runtime_install::verify_alignment(logger)?;
+
+    // 5. 安装成功 → 广播版本变更（前端刷新已安装版本/通道状态）
+    crate::core::events::emit_version_changed(app);
+    Ok(format!("已安装 dsh {version}（{channel} 通道）"))
 }
 
 /// 卸载 npm 全局 dsh 包（幂等：未安装时静默成功）
@@ -392,7 +488,11 @@ pub async fn get_install_paths() -> InstallPaths {
 ///
 /// 为何不解析 npm 的 `--loglevel=http` 真实进度：需额外网络请求行（相当于把
 /// 安装成本翻倍）且 npm 从不保证输出格式稳定；心跳方案零可靠性假设。
-fn install_npm_version(logger: &Arc<crate::core::logging::Logger>, version: &str) -> Result<String, String> {
+fn install_npm_version(
+    logger: &Arc<crate::core::logging::Logger>,
+    version: &str,
+    cancel: &CancelToken,
+) -> Result<String, String> {
     let spec = format!("@deepseek-ai/dsh@{version}");
     logger.info(&format!("开始 npm 安装 {spec} …"));
     // 共享进度值（行回调与心跳线程都只做 max 提升，不会回退）
@@ -441,8 +541,15 @@ fn install_npm_version(logger: &Arc<crate::core::logging::Logger>, version: &str
     if let Some(reg) = crate::core::config::current_npm_registry() {
         c.arg("--registry").arg(reg);
     }
-    let result = stream::run_streamed(logger, c, LogLevel::Info, LogLevel::Warn, Some(cb))
-        .map_err(|e| format!("npm 安装失败: {e}"));
+    let result = stream::run_streamed_with(
+        logger,
+        c,
+        LogLevel::Info,
+        LogLevel::Warn,
+        Some(cb),
+        stream::StreamHooks::with_cancel(cancel.clone()),
+    )
+    .map_err(|e| format!("npm 安装失败: {e}"));
     // 停心跳（成功失败都要停，否则成功后的 Done/100 会被心跳覆写）
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = heartbeat.join();

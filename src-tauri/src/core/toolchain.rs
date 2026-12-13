@@ -29,6 +29,115 @@ pub fn node_dir() -> PathBuf {
     toolchain_dir().join("node")
 }
 
+/// Node 的归属（修「无法卸载 / 无法升级」）
+///
+/// 为什么必须区分：本机实测 `where node` 指向用户手工装的
+/// `D:\Program Files\nodejs\node.exe`（v24.12.0），而启动器的工具链目录
+/// `%LOCALAPPDATA%\dsh-launcher\toolchain\node` 根本不存在。
+/// 旧实现只删自己的目录 → 日志写「Node 目录不存在，跳过删除」，
+/// 界面却报"Node 已卸载"——用户看到的就是"点了没用"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeOwner {
+    /// 启动器自己装的副本（可安全删除/替换）
+    Launcher,
+    /// PATH 里别处的 Node（手工安装 / 别的安装器装的），启动器不得删除
+    External(PathBuf),
+    /// 根本没有 node
+    None,
+}
+
+/// 纯决策：给定「内置副本是否存在」与「PATH 中 node.exe 路径」，判定归属。
+///
+/// 内置副本优先：它是启动器能管、能换版本的那一份。
+pub fn classify_node_owner(toolchain_has_node: bool, path_node: Option<&Path>) -> NodeOwner {
+    if toolchain_has_node {
+        return NodeOwner::Launcher;
+    }
+    match path_node {
+        Some(exe) => NodeOwner::External(exe.to_path_buf()),
+        None => NodeOwner::None,
+    }
+}
+
+/// `where node` 的第一条（PATH 中实际解析到的 node.exe）
+pub fn path_node_exe() -> Option<PathBuf> {
+    let mut probe = command::hidden("where");
+    probe.arg("node");
+    let out = probe.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = crate::core::text::decode(&out.stdout);
+    let line = text.lines().next()?.trim().to_string();
+    if line.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(line))
+    }
+}
+
+/// 当前 Node 归属（内置副本优先）
+pub fn node_owner() -> NodeOwner {
+    let managed = node_dir().join("node.exe").is_file();
+    let path_node = path_node_exe();
+    classify_node_owner(managed, path_node.as_deref())
+}
+
+/// 卸载 Node 的动作计划（纯决策，零 IO，便于单测）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeUninstallPlan {
+    /// 删启动器自己的目录
+    RemoveManaged,
+    /// 什么都没装，幂等成功
+    Noop,
+}
+
+/// 按归属决定"能不能卸、卸什么"；外部安装一律返回可读的中文拒绝理由。
+///
+/// 决策与执行分开：`uninstall_node` 只做 IO，本函数只做判断，
+/// 于是"外部 Node 必须拒绝"这条硬规则可以被单元测试直接锁住。
+pub fn plan_uninstall_node(owner: &NodeOwner) -> Result<NodeUninstallPlan, String> {
+    match owner {
+        NodeOwner::Launcher => Ok(NodeUninstallPlan::RemoveManaged),
+        NodeOwner::None => Ok(NodeUninstallPlan::Noop),
+        NodeOwner::External(exe) => Err(format!(
+            "不卸载：当前用的是外部安装的 Node（{}），不归启动器管。\n\
+             要换版本：① 把上面的 Node 版本填 24.22.3 → 点“重装/升级”（启动器装一份内置并优先使用）；\n\
+             ② 或到「设置→应用」里卸载外部 Node.js 后重试。",
+            exe.display()
+        )),
+    }
+}
+
+/// 实际会生效的 node.exe：内置副本优先，其次 PATH（纯决策，供单测）
+pub fn choose_node_exe(managed: Option<PathBuf>, path_node: Option<PathBuf>) -> Option<PathBuf> {
+    managed.or(path_node)
+}
+
+/// 实际会生效的 node.exe（启动器拉起的 dsh 与引擎检查都用它，避免两套判断）
+pub fn effective_node_exe() -> Option<PathBuf> {
+    let managed = node_dir().join("node.exe");
+    let managed = managed.is_file().then_some(managed);
+    choose_node_exe(managed, path_node_exe())
+}
+
+/// 实际会生效的 Node 版本（`<node> --version`，拿不到返回 None）
+pub fn effective_node_version() -> Option<String> {
+    let exe = effective_node_exe()?;
+    let mut c = command::hidden(&exe);
+    c.arg("--version");
+    let out = command::run_with_timeout(c, std::time::Duration::from_secs(15)).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = crate::core::text::decode(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 /// 带实时进度的下载：Invoke-WebRequest + 后台线程轮询目标文件大小，
 /// 按 Content-Length 占比推送 install://progress 事件（channel=toolchain）。
 ///
@@ -396,7 +505,11 @@ fn read_reg_string(hkey: windows::Win32::System::Registry::HKEY, value_name: &st
 pub fn install_node(logger: &Arc<Logger>) -> Result<String, String> {
     let cfg = AppConfig::load();
     // Node 官方 zip 地址；镜像源可通过配置覆盖
-    let version = NODE_VERSION; // 满足 dsh 要求 22.19+；后续可做成可选项
+    // 版本来自配置（空 = 内置默认）：dsh 的 engines.node 每版可能变
+    // （实测 0.2.3-alpha.4 要 22.19+，0.3.0-alpha.1 要 ^24.22.3 || >=26.13.1），
+    // 写死会让"一键装 Node"在新版 dsh 上装出一个够不着的版本。
+    let effective = cfg.effective_node_version();
+    let version = effective.as_str();
     let file = format!("node-{version}-win-x64.zip");
     let base = if cfg.node_mirror.is_empty() {
         format!("https://nodejs.org/dist/{version}")
@@ -451,17 +564,55 @@ pub fn install_node(logger: &Arc<Logger>) -> Result<String, String> {
         .map_err(|e| format!("写入用户 PATH 失败: {e}"))?;
     logger.info(&format!("已将 Node 目录写入用户 PATH: {node_path}"));
 
+    // BUG 修复（升级不生效）：系统 PATH 里可能有别的 Node，且 Windows 的系统 PATH
+    // 永远排在用户 PATH 之前，写注册表翻不过顺序。真正的生效点是"进程内前缀注入"
+    // （`pathutil::inject_node_path_into`）：只要内置副本存在，启动器拉起的
+    // dsh / npm / pnpm 就一律用它。这里把结论写清楚，避免用户以为白装了。
+    if let Some(external) = path_node_exe().filter(|exe| !exe.starts_with(&node_install)) {
+        let message = format!(
+            "内置 Node {version} 已装到 {}。启动器拉起的 dsh / npm / pnpm 会优先用它；\
+             系统里另有一份 Node（{}）不受影响、也没被改动。",
+            node_install.display(),
+            external.display()
+        );
+        logger.info(&message);
+        return Ok(message);
+    }
+
     Ok(format!(
         "Node {version} 已安装到 {}（已加入用户 PATH，重启终端后全局可用）",
         node_install.display()
     ))
 }
 
-/// 卸载 Node（本启动器安装的用户级目录）：删目录 + 移除用户 PATH 条目 + 删残留 shim。
-/// 不做其他事（不卸载系统级 Node）。
+/// 卸载 Node（只卸**启动器自己装的那份**）：删目录 + 移除用户 PATH 条目。
+///
+/// BUG 修复（无法卸载 Node）：旧实现无条件删 `toolchain\node` 并总是返回成功。
+/// 实测本机真正的 Node 在 `D:\Program Files\nodejs`（外部安装），启动器目录根本不存在，
+/// 于是日志写「Node 目录不存在，跳过删除」、界面报"已卸载"，用户看到的就是点了没用。
+/// 现在按归属分开处理：
+/// - Launcher：删自己的目录（真正卸载）
+/// - External：**明确报错**，给出路径与手动做法（启动器不删别人的东西）
+/// - None：幂等成功（本来就没有）
 pub fn uninstall_node(logger: &Arc<Logger>) -> Result<String, String> {
     let node_install = node_dir();
-    logger.info(&format!("开始卸载 Node（用户级目录）: {}", node_install.display()));
+    let owner = node_owner();
+    logger.info(&format!(
+        "开始卸载 Node：内置目录 {}；当前生效来源 {:?}",
+        node_install.display(),
+        owner
+    ));
+    match plan_uninstall_node(&owner) {
+        Err(message) => {
+            logger.warn(&message);
+            return Err(message);
+        }
+        Ok(NodeUninstallPlan::Noop) => {
+            logger.info("未发现任何 Node（外部与内置都没有），无需卸载");
+            return Ok("本来就没装 Node".to_string());
+        }
+        Ok(NodeUninstallPlan::RemoveManaged) => {}
+    }
     // 1. 清理用户 PATH 中的 node_dir
     let node_path = node_install.to_string_lossy().to_string();
     match crate::core::pathutil::remove_user_path_dir(&node_path) {
@@ -476,7 +627,18 @@ pub fn uninstall_node(logger: &Arc<Logger>) -> Result<String, String> {
     } else {
         logger.info("Node 目录不存在，跳过删除");
     }
-    Ok("Node 已卸载（用户级目录 + 用户 PATH 条目已清理）".to_string())
+    // 说明"还有一份外部 Node"：删掉内置副本后，dsh 会退回使用外部那份，
+    // 用户需要知道，否则会以为 Node 彻底没了。
+    let external_hint = match path_node_exe().filter(|exe| !exe.starts_with(&node_install)) {
+        Some(exe) => format!(
+            "；外部 Node 仍在：{}（启动器不再优先使用它，dsh 会退回用外部版本）",
+            exe.display()
+        ),
+        None => String::new(),
+    };
+    Ok(format!(
+        "已卸载启动器内置的 Node（目录 + 用户 PATH 条目已清理）{external_hint}"
+    ))
 }
 
 /// Git 安装包本地路径
@@ -709,8 +871,70 @@ pub fn install_python(logger: &Arc<Logger>) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        choose_node_exe, classify_node_owner, plan_uninstall_node, NodeOwner,
+        NodeUninstallPlan,
+    };
     use super::uninstall_entry_matches;
     use super::split_uninstall_cmd;
+    use std::path::{Path, PathBuf};
+
+    /// 关键路径（BUG：无法卸载 Node）：外部安装的 Node 必须判 External，
+    /// 让上层拒绝删除并给出正确做法；内置副本必须判 Launcher（可删可换）。
+    #[test]
+    fn test_classify_node_owner() {
+        let external = Path::new("D:\\Program Files\\nodejs\\node.exe");
+        // 本机实测形态：没有内置副本，PATH 指向外部 24.12.0
+        assert_eq!(
+            classify_node_owner(false, Some(external)),
+            NodeOwner::External(external.to_path_buf())
+        );
+        // 内置副本存在 → 归启动器（即使 PATH 里也有外部 Node，内置优先）
+        assert_eq!(
+            classify_node_owner(true, Some(external)),
+            NodeOwner::Launcher
+        );
+        // 都没有
+        assert_eq!(classify_node_owner(false, None), NodeOwner::None);
+    }
+
+    /// 关键路径（BUG：升级不生效）：决定"用哪个 node.exe"时内置副本必须优先。
+    #[test]
+    fn test_choose_node_exe_prefers_managed() {
+        let managed = PathBuf::from("C:\\toolchain\\node\\node.exe");
+        let external = PathBuf::from("D:\\Program Files\\nodejs\\node.exe");
+        assert_eq!(
+            choose_node_exe(Some(managed.clone()), Some(external.clone())),
+            Some(managed),
+            "内置副本存在时必须优先（否则升级永远看不到效果）"
+        );
+        assert_eq!(
+            choose_node_exe(None, Some(external.clone())),
+            Some(external)
+        );
+        assert_eq!(choose_node_exe(None, None), None);
+    }
+
+    /// 关键路径（BUG：无法卸载 Node）：外部安装必须**明确拒绝**并给做法，
+    /// 不能像旧实现那样删一个不存在的目录再报"已卸载"。
+    #[test]
+    fn test_plan_uninstall_node_refuses_external() {
+        let external = NodeOwner::External(PathBuf::from(
+            "D:\\Program Files\\nodejs\\node.exe",
+        ));
+        let error = plan_uninstall_node(&external).expect_err("外部 Node 必须拒绝卸载");
+        assert!(error.contains("不归启动器管"), "必须说清归属: {error}");
+        assert!(error.contains("重装/升级"), "必须给出可执行做法: {error}");
+
+        assert_eq!(
+            plan_uninstall_node(&NodeOwner::Launcher),
+            Ok(NodeUninstallPlan::RemoveManaged)
+        );
+        assert_eq!(
+            plan_uninstall_node(&NodeOwner::None),
+            Ok(NodeUninstallPlan::Noop)
+        );
+    }
 
     #[test]
     fn test_git_match_precise() {

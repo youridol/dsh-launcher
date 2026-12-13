@@ -92,8 +92,20 @@ pub(crate) fn kill_process_tree(pid: u32) {
 ///
 /// 用法：`let out = run_with_timeout(cmd, Duration::from_secs(120))?;`
 pub fn run_with_timeout(
+    cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    run_with_timeout_cancellable(cmd, timeout, None)
+}
+
+/// 与 [`run_with_timeout`] 相同，但可被用户取消（安装类长任务用）。
+///
+/// 取消与超时的区别：取消是**用户主动放弃**，返回 `io::ErrorKind::Interrupted`；
+/// 超时是失控兜底，返回 `TimedOut`。调用方据此区分"我点了取消"与"它自己挂了"。
+pub fn run_with_timeout_cancellable(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
+    cancel: Option<&crate::core::install_task::CancelToken>,
 ) -> std::io::Result<std::process::Output> {
     use std::io::Read;
     use std::process::Stdio;
@@ -104,6 +116,9 @@ pub fn run_with_timeout(
         .stdin(Stdio::null());
     let mut child = cmd.spawn()?;
     let pid = child.id();
+    if let Some(token) = cancel {
+        token.set_pid(pid);
+    }
 
     // 两个读线程并行收集输出（与 stream.rs 同理，防管道互堵）
     let stdout = child.stdout.take();
@@ -126,24 +141,22 @@ pub fn run_with_timeout(
     // 轮询等待退出，超时则强杀
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if let Some(token) = cancel {
+            if token.is_cancelled() {
+                kill_process_tree(pid);
+                wait_after_kill(&mut child, pid);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    format!("安装已中断（pid={pid}）"),
+                ));
+            }
+        }
         if let Some(st) = child.try_wait()? {
             break st;
         }
         if Instant::now() >= deadline {
             kill_process_tree(pid);
-            // 强杀后等待进程真正退出（回收句柄）。
-            // v0.4.15（审计修复）：加 3s 上限，防止 taskkill 失败（权限/被占）且
-            // 进程不退时 try_wait 永不 Some → 调用线程死循环卡死。
-            let kill_deadline = Instant::now() + std::time::Duration::from_secs(3);
-            loop {
-                if child.try_wait()?.is_some() {
-                    break;
-                }
-                if Instant::now() >= kill_deadline {
-                    break; // 尽力而为：句柄由进程退出时系统回收
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
+            wait_after_kill(&mut child, pid);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("命令执行超过 {}s 被强制终止（pid={pid}）", timeout.as_secs()),
@@ -151,6 +164,9 @@ pub fn run_with_timeout(
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
+    if let Some(token) = cancel {
+        token.clear_pid();
+    }
 
     let stdout = t_out.map(|t| t.join().unwrap_or_default()).unwrap_or_default();
     let stderr = t_err.map(|t| t.join().unwrap_or_default()).unwrap_or_default();
@@ -159,4 +175,24 @@ pub fn run_with_timeout(
         stdout,
         stderr,
     })
+}
+
+/// 强杀后等待进程真正退出（回收句柄）。
+///
+/// v0.4.15（审计修复）：加 3s 上限，防止 taskkill 失败（权限/被占）且进程不退时
+/// `try_wait` 永不返回 Some → 调用线程死循环卡死。取消路径与超时路径共用。
+fn wait_after_kill(child: &mut std::process::Child, pid: u32) {
+    let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(_) => return,
+        }
+        if std::time::Instant::now() >= kill_deadline {
+            eprintln!("[dsh-launcher] 强杀后进程仍未退出（pid={pid}），放弃等待");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }

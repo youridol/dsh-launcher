@@ -3,6 +3,7 @@
 //! 配置持久化在 `%APPDATA%\dsh-launcher\config.json`（core/config.rs）
 
 use crate::core::config::AppConfig;
+use crate::core::github::TokenProbe;
 use serde::Serialize;
 use std::sync::Mutex;
 use tauri::State;
@@ -31,7 +32,14 @@ pub struct ConfigView {
     pub github_mirror: String,
     /// v0.4.13（审计修复 2.4）：不再回传明文 token，只回传“是否已设置”
     pub github_token_set: bool,
+    /// 已设置的 Token 形态是否合法（BUG：GitHub 通道取不到版本）
+    ///
+    /// `github_token_set=false` 时恒为 false；为 false 但 set=true 表示
+    /// 配置里躺着一条不能用的值（旧版本写入的脏值），前端应提示"清空/重设"。
+    pub github_token_valid: bool,
     pub node_mirror: String,
+    /// 工具链要安装的 Node 版本（空 = 内置默认）
+    pub node_version: String,
     pub close_exits: bool,
     pub minimize_to_tray: bool,
     pub keep_dsh_on_exit: bool,
@@ -55,7 +63,9 @@ impl From<AppConfig> for ConfigView {
             npm_registry: c.npm_registry,
             github_mirror: c.github_mirror,
             github_token_set: !c.github_token.is_empty(),
+            github_token_valid: crate::core::config::looks_like_github_token(&c.github_token),
             node_mirror: c.node_mirror,
+            node_version: c.node_version,
             close_exits: c.close_exits,
             minimize_to_tray: c.minimize_to_tray,
             keep_dsh_on_exit: c.keep_dsh_on_exit,
@@ -113,21 +123,104 @@ pub fn set_endpoint(state: State<'_, crate::AppState>, host: String, port: u16) 
 
 /// 保存 GitHub Token（防 API 限流 / git 认证增强）
 /// token 内容不落日志（打码提示），避免敏感信息泄露
+///
+/// BUG 修复（GitHub 通道取不到版本）：保存前做两道闸门——
+/// 1. **形态**：必须是 `ghp_…` / `github_pat_…` / 40 位十六进制这类真 Token。
+///    实测事故是一条 30284 字符的脏值被当成 token 塞进 git 认证头，GitHub 直接
+///    `invalid credentials` / `431`，整条通道报废，而报错完全看不出是本地配置坏了。
+/// 2. **在线校验**：用一次 `git ls-remote` 让 GitHub 自己回答"这 token 行不行"。
+///    连不上 GitHub 时**不阻断保存**（如实提示"无法验证"），离线用户不能被卡死。
 #[tauri::command]
 pub fn set_github_token(state: State<'_, crate::AppState>, token: String) -> Result<(), String> {
     let token = token.trim().to_string();
-    let _guard = cfg_write_lock();
-    let mut cfg = AppConfig::load();
     // v0.4.13（审计修复 2.4）：空串 = 不修改（前端“留空保持原值”语义），
     // 避免旧 UI 把已保存 token 误清空。
     if token.is_empty() {
+        state
+            .logger
+            .info("未输入 Token，保持已保存的值不变（要清空请点“清空 Token”）");
         return Ok(());
     }
+    if !crate::core::config::looks_like_github_token(&token) {
+        return Err(
+            "Token 格式不对：应形如 ghp_xxxx 或 github_pat_xxxx（不能有空格/换行）".to_string(),
+        );
+    }
+    match crate::core::github::probe_token(&token) {
+        TokenProbe::Valid => state.logger.info("GitHub Token 校验通过"),
+        TokenProbe::Invalid(reason) => {
+            state
+                .logger
+                .warn(&format!("GitHub Token 被 GitHub 拒绝，已取消保存：{reason}"));
+            return Err(format!(
+                "GitHub 拒绝这个 Token（可能过期或没有仓库权限），未保存：{reason}"
+            ));
+        }
+        TokenProbe::Unreachable(reason) => state.logger.warn(&format!(
+            "无法联网校验 GitHub Token（{reason}），按用户要求先保存；联网后可再点保存复验"
+        )),
+    }
+    let _guard = cfg_write_lock();
+    let mut cfg = AppConfig::load();
     cfg.github_token = token;
     cfg.save()?;
     state
         .logger
         .info("GitHub Token 已保存（敏感信息不写入日志）");
+    Ok(())
+}
+
+/// 清空 GitHub Token（BUG：无法清空 github api token）
+///
+/// 为什么必须是独立命令：`set_github_token("")` 的语义是"不改"，用空串表达
+/// 清空会和"留空保持原值"的 UI 语义打架，用户永远删不掉一条坏 Token。
+/// 清空后 git 一律匿名访问（公开仓库完全够用）。
+#[tauri::command]
+pub fn clear_github_token(state: State<'_, crate::AppState>) -> Result<(), String> {
+    let _guard = cfg_write_lock();
+    let mut cfg = AppConfig::load();
+    if cfg.github_token.is_empty() {
+        state.logger.info("GitHub Token 本来就为空，无需清空");
+        return Ok(());
+    }
+    cfg.github_token = String::new();
+    cfg.save()?;
+    state
+        .logger
+        .info("GitHub Token 已清空（之后 git 一律匿名访问）");
+    Ok(())
+}
+
+/// 设置工具链要安装的 Node 版本（BUG：装不上 0.3.0-alpha.1）
+///
+/// dsh 的 `engines.node` 会随版本变（0.3.0-alpha.1 要 `^24.22.3 || >=26.13.1`），
+/// 写死一个版本必然在某版 dsh 上装不动，所以做成配置项。
+/// 空串 = 回到内置默认。
+#[tauri::command]
+pub fn set_node_version(state: State<'_, crate::AppState>, version: String) -> Result<(), String> {
+    let trimmed = version.trim().trim_start_matches('v').to_string();
+    if !trimmed.is_empty() {
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        let ok = parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        if !ok {
+            return Err(format!("Node 版本号格式不对：{version}（应形如 24.22.3）"));
+        }
+    }
+    let _guard = cfg_write_lock();
+    let mut cfg = AppConfig::load();
+    cfg.node_version = trimmed.clone();
+    cfg.save()?;
+    let display = if trimmed.is_empty() {
+        format!("内置默认 {}", crate::core::toolchain::NODE_VERSION)
+    } else {
+        format!("v{trimmed}")
+    };
+    state
+        .logger
+        .info(&format!("工具链 Node 版本已设为 {display}"));
     Ok(())
 }
 

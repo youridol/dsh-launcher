@@ -55,6 +55,8 @@ src-tauri/src/
     ├── profile.rs        #   **唯一**调用 dsh/pnpm 与读写 profile 文件的适配器
     ├── dshhome.rs        #   **唯一** DSH_HOME / agentsHome 解析实现 + 官方扫描根常量集中处
     ├── github.rs         #   GitHub 通道：tag 查询、clone/build、全局 shim、dsh 归属探测
+    ├── install_task.rs   #   安装取消原语：全局单槽位 + 取消令牌（置位即杀进程树）+ RAII 释放
+    ├── runtime_install.rs #  运行时与 profile 版本对齐：Node 引擎闸门 / 官方包对齐 / 收敛 / 校验
     ├── toolchain.rs      #   工具链下载/解压/安装/卸载（Node/Git/Python）
     ├── tray.rs           #   系统托盘与窗口关闭/最小化行为
     ├── plugin/           #   插件管理（ADR-0005）

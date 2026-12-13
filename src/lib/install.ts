@@ -4,7 +4,13 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 /** 安装阶段（对应 Rust InstallPhase） */
-export type InstallPhase = "prepare" | "download" | "install" | "build" | "done";
+export type InstallPhase =
+  | "prepare"
+  | "download"
+  | "install"
+  | "build"
+  | "done"
+  | "cancelled";
 
 /** 进度事件载荷（对应 Rust ProgressPayload） */
 export interface InstallProgress {
@@ -33,4 +39,5 @@ export const PHASE_LABELS: Record<InstallPhase, string> = {
   install: "安装依赖",
   build: "构建中",
   done: "已完成",
+  cancelled: "已中断",
 };

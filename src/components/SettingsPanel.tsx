@@ -6,6 +6,7 @@ import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import {
+  clearGithubToken,
   getConfig,
   getInstalledVersion,
   setGithubToken,
@@ -42,6 +43,11 @@ export default function SettingsPanel() {
   // v0.4.13（审计修复 2.4）：Rust 不再回传明文 token，只回传是否已设置
   const [githubToken, setGithubTokenState] = useState("");
   const [tokenSet, setTokenSet] = useState(false);
+  // Token 形态是否合法（false + tokenSet=true = 配置里躺着一条不能用的脏值）
+  const [tokenValid, setTokenValid] = useState(true);
+  // 清空 Token 的两步确认（不弹嵌套对话框：本面板本身就在对话框里）
+  const [confirmClear, setConfirmClear] = useState(false);
+  const confirmClearTimer = useRef<number | null>(null);
 
   // 滑动开关
   const [switches, setSwitchesState] = useState({
@@ -64,6 +70,7 @@ export default function SettingsPanel() {
       setGithubMirror(c.githubMirror);
       setNodeMirror(c.nodeMirror);
       setTokenSet(c.githubTokenSet);
+      setTokenValid(c.githubTokenValid);
       // 不回显明文 token：输入框恒为空，placeholder 提示是否已设置
       setGithubTokenState("");
       setSwitchesState({
@@ -101,19 +108,61 @@ export default function SettingsPanel() {
   async function saveToken() {
     const t = githubToken.trim();
     if (!t) {
-      // 留空 = 不修改（后端同样语义；避免覆盖已保存 token）
-      toast.info(tokenSet ? "Token 未修改（已保存的保持不变）" : "未输入 Token");
+      // 留空 = 不修改（后端同样语义）；要删请点"清空 Token"
+      toast.info(
+        tokenSet ? "Token 未修改（要删除请点“清空 Token”）" : "未输入 Token",
+      );
       return;
     }
     try {
       await setGithubToken(t);
       setTokenSet(true);
+      setTokenValid(true);
       setGithubTokenState("");
       toast.success("GitHub Token 已保存（仅存本机，不再回显）");
     } catch (e) {
-      toast.error(`保存失败: ${e}`);
+      toast.error("保存失败", { description: String(e) });
     }
   }
+
+  /** 清空 Token（BUG：无法清空 github api token）：两步确认，5 秒内不点自动取消 */
+  async function clearToken() {
+    if (!confirmClear) {
+      setConfirmClear(true);
+      if (confirmClearTimer.current !== null) {
+        window.clearTimeout(confirmClearTimer.current);
+      }
+      confirmClearTimer.current = window.setTimeout(() => {
+        setConfirmClear(false);
+        confirmClearTimer.current = null;
+      }, 5000);
+      return;
+    }
+    if (confirmClearTimer.current !== null) {
+      window.clearTimeout(confirmClearTimer.current);
+      confirmClearTimer.current = null;
+    }
+    setConfirmClear(false);
+    try {
+      await clearGithubToken();
+      setTokenSet(false);
+      setTokenValid(true);
+      setGithubTokenState("");
+      toast.success("Token 已清空（之后 git 按匿名访问）");
+      refresh();
+    } catch (e) {
+      toast.error("清空失败", { description: String(e) });
+    }
+  }
+
+  // 卸载时清理确认定时器
+  useEffect(() => {
+    return () => {
+      if (confirmClearTimer.current !== null) {
+        window.clearTimeout(confirmClearTimer.current);
+      }
+    };
+  }, []);
 
   async function toggleSwitch(key: keyof typeof switches, value: boolean) {
     // 基于最新快照构造（v0.4.13，审计修复 I11）：避免连续切换时陈旧闭包覆盖
@@ -227,19 +276,40 @@ export default function SettingsPanel() {
             value={githubToken}
             onChange={(e) => setGithubTokenState(e.target.value)}
             placeholder={
-              tokenSet
+              tokenSet && tokenValid
                 ? "已保存（输入新值覆盖；留空保持不变）"
+                : tokenSet && !tokenValid
+                  ? "已保存的值不能用了（格式非法），请清空后重设"
                 : "ghp_xxx（Personal Access Token，可选）"
             }
+            aria-invalid={tokenSet && !tokenValid}
             className="text-xs"
           />
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             用于 git 认证增强，避免 GitHub API/克隆限流；留空为匿名访问
-            {tokenSet && "（已保存，出于安全不回显）"}
+            {tokenSet && tokenValid && "（已保存，出于安全不回显）"}
           </p>
-          <Button variant="secondary" size="sm" className="self-start" onClick={saveToken}>
-            保存 Token
-          </Button>
+          {tokenSet && !tokenValid && (
+            <p className="text-[11px] leading-relaxed text-destructive">
+              已保存的 Token 格式非法（例如旧版本写入的脏值），它会让 GitHub
+              通道整条取不到版本。请点“清空 Token”。
+            </p>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button variant="secondary" size="sm" onClick={saveToken}>
+              保存 Token
+            </Button>
+            {tokenSet && (
+              <Button
+                variant="destructive"
+                size="sm"
+                onClick={clearToken}
+                title="删除已保存的 Token，之后 git 按匿名访问"
+              >
+                {confirmClear ? "再点一次确认清空" : "清空 Token"}
+              </Button>
+            )}
+          </div>
         </div>
       </div>
 

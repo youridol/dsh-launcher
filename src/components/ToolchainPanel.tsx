@@ -12,12 +12,16 @@ import { Button } from "@/components/ui/button";
 import { CardDescription, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   batchInstallToolchains,
   batchUninstallToolchains,
   detectToolchain,
+  getConfig,
   installToolchain,
   listenToolchainChanged,
+  setNodeVersion,
   uninstallToolchain,
   type BatchResult,
   type ToolchainItem,
@@ -64,6 +68,10 @@ export default function ToolchainPanel() {
   const [uacPending, setUacPending] = useState(false);
   // 一键卸载确认弹窗
   const [confirmUninstall, setConfirmUninstall] = useState(false);
+  // Node 安装版本（BUG：装不上 0.3.0-alpha.1 —— dsh 的 engines.node 每版会变）
+  const [nodeVersion, setNodeVersionState] = useState("");
+  const [savedNodeVersion, setSavedNodeVersion] = useState("");
+  const [savingNodeVersion, setSavingNodeVersion] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -71,6 +79,13 @@ export default function ToolchainPanel() {
     } catch (e) {
       console.error("检测工具链失败", e);
       toast.error(`检测工具链失败: ${e}`);
+    }
+    try {
+      const cfg = await getConfig();
+      setNodeVersionState(cfg.nodeVersion ?? "");
+      setSavedNodeVersion(cfg.nodeVersion ?? "");
+    } catch (e) {
+      console.error("读取 Node 版本配置失败", e);
     }
   }, []);
 
@@ -201,6 +216,24 @@ export default function ToolchainPanel() {
     }
   }
 
+  /** 保存 Node 安装版本（空 = 内置默认）。下一次"一键安装/重新安装 Node"生效。 */
+  async function saveNodeVersionConfig() {
+    setSavingNodeVersion(true);
+    try {
+      await setNodeVersion(nodeVersion.trim().replace(/^v/, ""));
+      setSavedNodeVersion(nodeVersion.trim().replace(/^v/, ""));
+      toast.success(
+        nodeVersion.trim()
+          ? `Node 安装版本已设为 v${nodeVersion.trim().replace(/^v/, "")}`
+          : "Node 安装版本已恢复内置默认",
+      );
+    } catch (e) {
+      toast.error("保存 Node 版本失败", { description: String(e) });
+    } finally {
+      setSavingNodeVersion(false);
+    }
+  }
+
   return (
     <div className="flex flex-col">
       {/* 标题块：窄宽度下批量操作按钮组换行到标题下方 */}
@@ -243,6 +276,44 @@ export default function ToolchainPanel() {
       </div>
       <Separator className="my-3" />
       <div className="space-y-2">
+        {/* Node 安装版本：dsh 的 engines.node 每版可能变（0.3.0-alpha.1 要 ^24.22.3 || ≥26.13.1），
+            写死会让"一键装 Node"装出一个够不着的版本，故做成可配项。 */}
+        <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/60 bg-muted/30 p-2">
+          <Label htmlFor="node-version" className="shrink-0 text-xs">
+            Node 版本
+          </Label>
+          <Input
+            id="node-version"
+            value={nodeVersion}
+            onChange={(e) => setNodeVersionState(e.target.value)}
+            placeholder="24.22.3（留空 = 内置默认）"
+            className="h-7 min-w-[8rem] flex-1 text-xs"
+          />
+          {["22.19.0", "24.22.3"].map((preset) => (
+            <Button
+              key={preset}
+              variant="ghost"
+              size="xs"
+              className="shrink-0"
+              onClick={() => setNodeVersionState(preset)}
+              title={`填入 ${preset}`}
+            >
+              {preset}
+            </Button>
+          ))}
+          <Button
+            variant="secondary"
+            size="xs"
+            className="shrink-0"
+            disabled={savingNodeVersion || nodeVersion === savedNodeVersion}
+            onClick={saveNodeVersionConfig}
+          >
+            {savingNodeVersion ? "保存中…" : "保存版本"}
+          </Button>
+        </div>
+        <p className="px-1 text-[11px] leading-relaxed text-muted-foreground">
+          装 dsh 时报「Node 版本不够」就改这里：填 24.22.3 → 保存 → 重新安装 Node → 再装 dsh。
+        </p>
         {/* 安装进度条（channel=toolchain 时显示） */}
         {progress && (
           <div className="rounded-md border border-border/60 bg-muted/30 p-2">
@@ -276,9 +347,15 @@ export default function ToolchainPanel() {
                   ? `已安装 ${item.installedVersion}`
                   : "未安装"}
                 <span className="ml-1.5">要求: {item.required}</span>
+                {/* Node 归属：外部安装的那份启动器删不掉、也换不了版本（BUG：无法卸载/升级） */}
+                {item.name === "node" && item.path && (
+                  <span className="ml-1.5" title={item.path}>
+                    · {item.managed ? "启动器安装" : "外部安装"}
+                  </span>
+                )}
               </span>
-              {/* 已安装 → 卸载按钮（npm/pnpm 不单独卸载，随 Node 目录删除） */}
-              {item.state === "present" &&
+              {/* 已安装/版本不符 → 卸载按钮（npm/pnpm 不单独卸载，随 Node 目录删除） */}
+              {(item.state === "present" || item.state === "mismatch") &&
                 (item.name === "node" || item.name === "git" || item.name === "python") && (
                   <Button
                     variant="outline"
@@ -286,23 +363,36 @@ export default function ToolchainPanel() {
                     className="shrink-0"
                     disabled={busyName !== null || batchBusy}
                     onClick={() => handleUninstall(item.name)}
-                    title={`卸载 ${ITEM_LABEL[item.name] ?? item.name}`}
+                    title={
+                      item.name === "node" && !item.managed
+                        ? "这是外部安装的 Node，启动器删不掉；点击会告诉你正确做法"
+                        : `卸载 ${ITEM_LABEL[item.name] ?? item.name}`
+                    }
                   >
                     <Trash2 className="size-3" />
                     {busyName === item.name ? "卸载中…" : "卸载"}
                   </Button>
                 )}
-              {/* 未就绪 → 安装按钮 */}
-              {item.state !== "present" && item.name !== "npm" && (
+              {/* 未就绪 / 版本不符 / Node 已就绪 → 安装（重装=升级）按钮 */}
+              {(item.state !== "present" || item.name === "node") && item.name !== "npm" && (
                 <Button
                   variant="secondary"
                   size="xs"
                   className="shrink-0"
                   disabled={busyName !== null || batchBusy}
                   onClick={() => handleInstall(item.name)}
+                  title={
+                    item.name === "node" && item.state === "present"
+                      ? "按上面的「Node 版本」重装一份内置 Node（启动器优先使用它，不动系统里的那份）"
+                      : undefined
+                  }
                 >
                   <Download className="size-3" />
-                  {busyName === item.name ? "安装中…" : "一键安装"}
+                  {busyName === item.name
+                    ? "安装中…"
+                    : item.name === "node" && item.state === "present"
+                      ? "重装/升级"
+                      : "一键安装"}
                 </Button>
               )}
               {/* npm 特殊提示：不可独立安装（随 Node） */}

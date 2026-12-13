@@ -27,7 +27,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 | IPC 封装 | `src/lib/tauri.ts` | 与 Rust 命令一一对应的类型化封装 |
 | 前端入口 | `src/main.tsx` 至 `src/App.tsx` | 界面渲染与交互 |
 
-当前规模（2026-12-07 取证）：Rust `src-tauri/src/` 50 文件 23625 行；前端 `src/` 31 文件 6268 行；`src-tauri/tests/` 25 文件 4687 行；Tauri 命令 49 个（`lib.rs` 的 `generate_handler!` 与 `src/lib/tauri.ts` 的 invoke 封装数量一致）；事件 7 个：`log://line`（常量定义在 `core/logging.rs::LOG_EVENT`），`install://progress`、`version://changed`、`toolchain://changed`、`plugin://changed`、`skill://changed`、`mcp://changed`（常量在 `core/events.rs`）。
+当前规模（2026-12-13 取证）：Rust `src-tauri/src/` 52 文件 26365 行；前端 `src/` 32 文件 7427 行；`src-tauri/tests/` 26 文件 4847 行；Tauri 命令 58 个（`lib.rs` 的 `generate_handler!` 与 `src/lib/tauri.ts` 的 invoke 封装都是 58，实测相等）；事件 7 个：`log://line`（常量定义在 `core/logging.rs::LOG_EVENT`），`install://progress`、`version://changed`、`toolchain://changed`、`plugin://changed`、`skill://changed`、`mcp://changed`（常量在 `core/events.rs`）。
 
 `core/plugin/` 子树分工是强制的：
 
@@ -53,7 +53,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 | 备份 / 工具链 / GitHub 通道安装目录 | `%LOCALAPPDATA%\dsh-launcher\{backups, toolchain, github-dsh\deepseek-harness}` |
 | dsh 数据目录 | `DSH_HOME`（默认 `%USERPROFILE%\.dsh`），只读展示、不接管 |
 
-`config.json` 的 15 个落盘字段见 `core/config.rs::AppConfig`：`host`、`port`、三类镜像（`npm_registry` / `github_mirror` / `node_mirror`）、`github_token`、7 个开关（`close_exits` / `minimize_to_tray` / `keep_dsh_on_exit` / `keep_dsh_home_on_uninstall` / `auto_start_dsh` / `auto_open_browser` / `auto_sync_plugins`）、`editor_command` 与 `editor_prompt_seen`；另有不落盘的派生视图字段 `host_auto`（配置视图告诉前端是否处于自动检测）。
+`config.json` 的 16 个落盘字段见 `core/config.rs::AppConfig`：`host`、`port`、三类镜像（`npm_registry` / `github_mirror` / `node_mirror`）、`github_token`、`node_version`（工具链面板可填，空值由 `AppConfig::effective_node_version` 取默认）、7 个开关（`close_exits` / `minimize_to_tray` / `keep_dsh_on_exit` / `keep_dsh_home_on_uninstall` / `auto_start_dsh` / `auto_open_browser` / `auto_sync_plugins`）、`editor_command` 与 `editor_prompt_seen`；另有不落盘的派生视图字段 `host_auto`（配置视图告诉前端是否处于自动检测，`AppConfig` 共 17 个字段）。
 
 `host` 为 dsh web 监听地址：空值表示自动检测默认路由所在网卡的具体 IPv4（`core::port::detect_primary_ip`，结果缓存），也可由状态卡显式指定本机 IPv4/IPv6。启动参数固定携带 `--host <host>`；dsh 官方拒绝通配地址，启动前由 `core::port::check_bind` 校验地址属于本机且端口可绑定。端口探活、URL 捕获、内嵌窗口主机校验都必须带上该地址，不能写死 127.0.0.1。
 
@@ -99,7 +99,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 
 ## 三、发布版本规范
 
-版本号采用十进一递进，不是语义化版本（ADR-0004）：`X.Y.Z` 递增时 `Z` 加一，`Z` 过 9 则 `Y` 加一、`Z` 归零，`Y` 过 9 进 `X`。当前版本 `0.9.17`（2026-12-07 取证）。
+版本号采用十进一递进，不是语义化版本（ADR-0004）：`X.Y.Z` 递增时 `Z` 加一，`Z` 过 9 则 `Y` 加一、`Z` 归零，`Y` 过 9 进 `X`。当前版本 `0.9.21`（2026-12-13 取证）。
 
 版本号必须同步五个文件、六处位置且全部一致：
 
@@ -151,6 +151,11 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 | `commands/` 只做后台线程派发与事件广播，业务逻辑全在 `core/` | `commands/*.rs` |
 | 前端不得传递任意路径，只能传闭集枚举或受管根内的路径 | `core/skill/editor.rs` |
 | GitHub 通道安装后必须无条件跟随一次 `dsh plugin install` 收敛；插件声明了 `dsh.bundle` 却未被对账进 `dsh.profile.bundles` 时必须重试收敛，仍不生效则回滚 | `core/github.rs`、`core/plugin/mod.rs` |
+| 安装取消只有一套原语：全局单槽位 + 取消令牌 + RAII 释放；任何长任务（npm/pnpm/git/dsh）都必须接受令牌，置位后 200ms 内杀进程树并返回 `cancelled`，不得只在界面置灰 | `core/install_task.rs`、`core/stream.rs`、`core/command.rs` |
+| git 认证头的唯一实现（`basic` + `x-access-token` base64），且认证被拒必须自动匿名重试一次；Token 形态判定只有一份 | `core/github.rs::git_auth_header_for`、`core/config.rs::looks_like_github_token` |
+| 运行时与 profile 的版本对齐只有一份实现（Node 引擎闸门 / 官方包对齐 / 收敛 / 校验）；任何通道安装后都必须走完这四步 | `core/runtime_install.rs` |
+| 安装顺序固定：**先 Node 闸门，后停 dsh**。装不了的版本不得先把用户正在用的 dsh 停掉 | `commands/version.rs::run_install` |
+| Node 归属与「用哪一份 node」只有一份判定（内置副本优先）；**外部安装的 Node 一律不得删除**，拒绝必须发生在停 dsh 之前 | `core/toolchain.rs::{NodeOwner,node_owner,plan_uninstall_node,choose_node_exe,effective_node_exe}` |
 
 **插件启停必须实现两条通道**，按行可寻址性选择（ADR-0005 D3 / D3b）：
 
@@ -182,7 +187,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 ## 五、安全注意事项
 
 - `DSH_HOME`（默认 `%USERPROFILE%\.dsh`）只读展示、不接管。卸载默认保留（`keep_dsh_home_on_uninstall` 默认开）。仅在用户关闭该开关后才可删除，删除前校验目录特征（含 `profiles/` 或 `settings.yaml`），不像 dsh 数据就拒绝删除。
-- GitHub Token 落盘前用 Windows DPAPI 加密，密文带 `dpapi1:` 前缀：**加密失败时取消保存**（防明文写盘），**解密失败时置空并标记状态**（禁静默回退明文）。Token 不写入日志，`get_config` 只返回 `github_token_set` 不返回明文。
+- GitHub Token 落盘前用 Windows DPAPI 加密，密文带 `dpapi1:` 前缀：**加密失败时取消保存**（防明文写盘），**解密失败时置空并标记状态**（禁静默回退明文）。Token 不写入日志，`get_config` 只返回 `github_token_set` / `github_token_valid` 不返回明文。读取时若遇到**没有前缀的裸 DPAPI 十六进制**（历史/异常形态）必须先尝试解密（`core/config.rs::diagnose_token` / `looks_like_legacy_dpapi_hex`）；解不开或不是 Token 形态一律置空并落日志——**绝不允许把怪异值当明文塞进 git 认证头**（实测 30284 字符脏值 → GitHub `invalid credentials` / `431`）。清空走独立 IPC `clear_github_token`，`set_github_token("")` 保持「不修改」语义。
 - dsh 配置文件只允许修改 marker 包裹的受管区块，区块之外逐字节保留。
 - 写 `dsh.profile.bundles`（层成员通道）只允许**局部原子编辑**：只替换该数组的字节区间，`dependencies`、`patchReload`、未知字段与缩进风格逐字节保留，禁止整体重写（会丢用户手工字段）。定位失败或结构异常必须立即失败且**不写盘**，禁止猜位置写入（`core/profile.rs::set_bundle_selected`）。
 - 停止与端口清剿前必须校验监听进程命令行形如 dsh（`core/process.rs::cmdline_looks_like_dsh`，含 `deepseek-harness`、`bin.ts`、`@deepseek-ai` 这类特征）。无法判定时保留进程并写警告日志，禁止按端口直接结束进程。
@@ -198,9 +203,11 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 
 ## 六、测试要求
 
-单元测试：`cargo test --lib`，当前 **253 项**通过（2026-12-07 实测）。
+单元测试：`cargo test --lib`，当前 **288 项**通过（2026-12-13 实测）。
 
-离线集成测试共 **16 个文件 82 项**，全部实测通过（2026-12-07 实测，`tray_icon_test` 新增 1 项后由 81 变 82）。其中 **13 个在 CI 门禁内**：`config_default_test`、`tray_icon_test`、`concurrency_test`、`icon_window_test`、`path_inject_test`、`github_channel_state_test`、`version_sync_test`、`part_b_compliance_test`、`plugin_pipeline_test`、`mcp_pipeline_test`、`skill_write_pipeline_test`、`skill_import_pipeline_test`、`contract_types_test`。
+集成测试共 **26 个文件 100 项**，其中 7 项带 `#[ignore]`（夜间跑），本地 `cargo test --tests` 实测 **93 项通过、0 失败**（2026-12-13 实测）。其中 **14 个文件在 CI 门禁内**：`config_default_test`、`tray_icon_test`、`concurrency_test`、`icon_window_test`、`path_inject_test`、`github_channel_state_test`、`version_sync_test`、`part_b_compliance_test`、`plugin_pipeline_test`、`mcp_pipeline_test`、`skill_write_pipeline_test`、`skill_import_pipeline_test`、`contract_types_test`、`install_cancel_test`（v0.9.20 新接入）。
+
+两条锁关键路径的测试：`install_cancel_test`（3 项）用**真实进程**锁住「置位后进程树被杀、返回 cancelled」；`path_inject_test`（6 项）锁住「内置 Node 副本必须注入子进程 PATH 并排在最前」与反向哨兵「没内置副本不得改写 PATH」。
 
 **3 个未接入任何流水线（已知缺口）**：`startup_inactive_entries_test`、`hmr_reload_test`、`plugin_unaddressable_disable_test`。`ci.yml` 与 `nightly.yml` 均无引用，只在本地手工跑。这 3 个恰是锁最近三版行为的关键测试，接线属待办。
 
@@ -229,7 +236,7 @@ $env:DSH_LAUNCHER_E2E=1; cargo test --manifest-path src-tauri/Cargo.toml --test 
 
 测试失败处理：先复现并定位根因，没有证据不允许改代码。修复前按 `[问题定位]`、`[关键日志证据]`、`[解决方案设计]` 三段写预案；修复后按复现步骤回归验证，回复附验证结果。禁止 mock、伪造数据或仅为让测试通过的处理方式。
 
-**验证基线（v0.9.17，2026-12-07 实测）**：两个 tsc 检查退出码 0；`npm run build` 成功；版本一致性六处 `0.9.17`；253 项单元测试通过；16 个离线集成测试文件 82 项全部通过；`npm run tauri build` 成功，产出 `dsh-launcher_0.9.17_x64-setup.exe`。布局回归 33/33、CSP 回归 8/8 为 v0.9.14 基线，本轮未重跑；`cargo check --all-targets` 本轮未单独跑（`cargo test --tests` 全绿已覆盖编译）。
+**验证基线（v0.9.21，2026-12-13 实测）**：两个 tsc 检查退出码 0；`npm run build` 成功；版本一致性六处 `0.9.21`；`cargo check --all-targets` 零错误（仅 `mcp_pipeline_test` 一条既有命名警告）；288 项单元测试 + 26 个集成测试文件（执行 93 项）全部通过；`npm run tauri build` 产出 `dsh-launcher_0.9.21_x64-setup.exe`。布局回归 33/33、CSP 回归 8/8 仍为 v0.9.14 基线，本轮未重跑。
 
 ## 七、常见任务
 
@@ -243,7 +250,7 @@ $env:DSH_LAUNCHER_E2E=1; cargo test --manifest-path src-tauri/Cargo.toml --test 
 2. 按 `[问题定位]`、`[关键日志证据]`、`[解决方案设计]` 写预案。
 3. **先判定问题归属**：对比 dsh 官方实现（`%APPDATA%\npm\node_modules\@deepseek-ai\dsh`）与启动器代码，分清上游行为与启动器缺陷。上游行为变化时改注释与文档，不改上游。
 4. 按预案改代码，回归验证，回复附验证结果。
-5. 改插件管理、HMR 判定、行可寻址性或启动健康审查时，额外跑：lib 单测 → 16 个离线集成测试文件 → 上面两个只读真机探针（确认 fixture 与当前环境未脱节）。
+5. 改插件管理、HMR 判定、行可寻址性或启动健康审查时，额外跑：lib 单测 → 全部集成测试文件 → 上面两个只读真机探针（确认 fixture 与当前环境未脱节）。
 6. 新增判定逻辑必须同时补**反向哨兵**测试（如抹掉行 `name` 后必须判不可用，证明判定真的依赖该字段），不得只写正例。
 
 **升级依赖**：确认上游最新稳定版本与兼容范围 → 改 `package.json` 或 `src-tauri/Cargo.toml` 并 `npm install` / `cargo update` → 跑第二节全部检查 → 出现兼容问题、构建失败或运行不稳定时回退到先前确定的版本。
@@ -285,3 +292,19 @@ $env:DSH_LAUNCHER_E2E=1; cargo test --manifest-path src-tauri/Cargo.toml --test 
 - 验证：`tray_icon_test` 3 项通过；`cargo test --tests` 全绿（253 单元 + 16 文件 82 项离线）；两个 tsc 退出码 0；`npm run tauri build` 成功。实机启动 `target/release/dsh-launcher.exe` 截图对比：托盘白方块直径约 13px→18px，鲸鱼同步变大，边缘仍锐利；主窗口与内嵌窗口图标未受影响。
 - 踩坑与纠正：新 exe 路径默认落在托盘溢出区，需在「显示隐藏的图标」里查看，不是图标没生成。
 - 遗留：无。`CHANGELOG.md` 的 `0.9.16` 条目由远端自动版本迭代提交补齐，`0.9.17` 条目已就位。
+
+### 本轮总结（2026-12-12，修四个 BUG → v0.9.20）
+
+- 目标：GitHub 通道取不到版本、安装无法中断、无法清空 GitHub Token、装不上 0.3.0-alpha.1。
+- 根因（实测）：① `config.json` 的 `github_token` 是 30284 字符、无 `dpapi1:` 前缀的裸 DPAPI 十六进制，旧实现当明文塞进 git 认证头 → `invalid credentials` / `431`；② 安装流程没有取消令牌，界面按钮只在内存里「假停」；③ 设置面板用 `set_github_token("")` 表达删除，语义与「不修改」冲突，没有独立清空入口；④ 0.3.0-alpha.1 要求 Node `^24.22.3 || >=26.13.1`，本机 24.12.0 只得到 `EBADENGINE` 警告，且 npm 通道装完不收敛 profile。
+- 变更：`core::config::diagnose_token` / `looks_like_legacy_dpapi_hex`（裸密文先解密，解不开置空）；`core::github::git_auth_header_for` 改 GitHub 只认的 `basic` + `x-access-token` base64，认证被拒自动匿名重试一次；新增 `core::install_task`（全局单槽位 + 取消令牌 + RAII）与 `core::stream` / `core::command` 取消通道，新增 IPC `cancel_install`、进度阶段 `cancelled`、版本面板「中断安装」按钮；新增 IPC `clear_github_token` 与设置面板两步确认；新增 `core::runtime_install`（Node 引擎闸门 / 官方包对齐 / 收敛 / 校验）与 `AppConfig.node_version` + `set_node_version`。
+- 验证：见下方 v0.9.21 验证基线（两版改动一起回归）。
+- 遗留：中断 npm 安装会留半装全局包（npm 自身限制，已在 CHANGELOG 记为已知限制）；工具链下载本身不支持取消（只有 dsh 安装与 npm/git 长任务接了令牌）。
+
+### 本轮总结（2026-12-13，修「无法卸载 Node / 无法升级 Node 版本」→ v0.9.21）
+
+- 现象：工具链里点「卸载」没反应；把 Node 版本改成 24.22.3 也没有升级入口。
+- 根因（实测日志 `卸载 Node 前… / 用户 PATH 中无该 Node 目录 / Node 目录不存在，跳过删除`）：① 真实 Node 在 `D:\Program Files\nodejs`（外部安装），启动器目录 `%LOCALAPPDATA%\dsh-launcher\toolchain\node` 不存在，旧实现无条件删空目录并报成功；② 前端只在 `state !== "present"` 时给安装按钮，Node 已就绪就没有升级入口；③ `pathutil::node_dir_injection` 在「系统 PATH 已有 node」时不注入，装了内置副本也永远解析到旧版本。
+- 变更：`core::toolchain` 增 `NodeOwner` / `node_owner` / `plan_uninstall_node` / `choose_node_exe` / `effective_node_exe` / `effective_node_version`（内置副本优先）；`uninstall_node` 对外部安装**明确拒绝**并给两条做法，拒绝发生在停 dsh 之前；`node_dir_injection` 有内置副本即前缀注入；引擎闸门改用 `effective_node_version`；`ToolchainItem` 增 `managed` / `path`，前端显示「启动器安装 / 外部安装」且已就绪也提供「重装/升级」。
+- 验证：`cargo test --lib` 288 项；`cargo test --tests` 26 个集成文件全部通过；路径注入回归改为双向锁（必须注入 + 没内置副本不得改写 PATH）。
+- 遗留：**未视觉验证**——点「卸载」看到拒绝文案、点「重装/升级」真的下载并让内置 Node 生效；理由与本机限制见下方交付说明。

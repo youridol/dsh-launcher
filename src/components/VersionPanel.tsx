@@ -17,6 +17,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Progress } from "@/components/ui/progress";
 import {
+  cancelInstall,
   getInstalledVersion,
   getInstallPaths,
   installVersion,
@@ -31,7 +32,7 @@ import {
   type InstallProgress,
 } from "@/lib/install";
 import { toast } from "sonner";
-import { Package, RefreshCw, Loader2 } from "lucide-react";
+import { Package, RefreshCw, Loader2, Square } from "lucide-react";
 import ToolchainPanel from "@/components/ToolchainPanel";
 import { cn } from "@/lib/utils";
 
@@ -59,6 +60,8 @@ export default function VersionPanel() {
   const [refreshing, setRefreshing] = useState(false);
   // 安装进度（当前安装任务）
   const [progress, setProgress] = useState<InstallProgress | null>(null);
+  // 已点过"中断安装"（按钮转圈，防重复点击）
+  const [cancelling, setCancelling] = useState(false);
   // 进度条延迟清理定时器句柄（v0.4.13，审计修复 L1：卸载时清理，避免卸载后 setState）
   const clearTimerRef = useRef<number | null>(null);
 
@@ -114,6 +117,24 @@ export default function VersionPanel() {
     }
   }, []);
 
+  /** 中断安装（BUG：安装无法中断）。点一下就立刻返回，进程在 200ms 内被杀。 */
+  async function handleCancel() {
+    if (cancelling) return;
+    setCancelling(true);
+    try {
+      const had = await cancelInstall();
+      if (had) {
+        toast.info("已请求中断，正在停止安装进程…");
+      } else {
+        toast.info("当前没有进行中的安装任务");
+      }
+    } catch (e) {
+      toast.error(`中断失败: ${e}`);
+    } finally {
+      setCancelling(false);
+    }
+  }
+
   useEffect(() => {
     refresh();
   }, [refresh]);
@@ -161,6 +182,7 @@ export default function VersionPanel() {
 
   async function handleInstall(channel: string, version: string) {
     setBusy(true);
+    setCancelling(false);
     setProgress({ channel, phase: "prepare", percent: 0, message: "准备中…" });
     try {
       const msg = await installVersion(channel, version);
@@ -170,10 +192,23 @@ export default function VersionPanel() {
       if (channel === "github" || channel === "npm") setActive(channel);
       refresh();
     } catch (e) {
-      setProgress(null);
-      toast.error(`安装失败: ${e}`);
+      const text = String(e);
+      if (text.includes("已中断")) {
+        // 中断不是失败，但也不是完成：保留进度条显示"已中断"
+        setProgress({ channel, phase: "cancelled", percent: 0, message: "安装已中断（未完成）" });
+        toast.info("安装已中断（未完成）");
+      } else {
+        setProgress(null);
+        // 长原因（含 Node 版本要求等多行说明）放 description，避免被截断
+        if (text.length > 60) {
+          toast.error("安装失败", { description: text });
+        } else {
+          toast.error(`安装失败: ${text}`);
+        }
+      }
     } finally {
       setBusy(false);
+      setCancelling(false);
       // 完成后延迟清除进度条（让用户看到 100%）——句柄登记，卸载时清理（审计修复 L1）
       if (clearTimerRef.current !== null) window.clearTimeout(clearTimerRef.current);
       clearTimerRef.current = window.setTimeout(
@@ -301,9 +336,28 @@ export default function VersionPanel() {
               <span className="font-medium">
                 {PHASE_LABELS[progress.phase] ?? progress.phase}
               </span>
-              <span className="tabular-nums text-muted-foreground">
-                {progress.percent}%
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="tabular-nums text-muted-foreground">
+                  {progress.percent}%
+                </span>
+                {/* 中断安装：只在任务进行中显示（完成/中断后自然消失） */}
+                {busy && progress.phase !== "done" && progress.phase !== "cancelled" && (
+                  <Button
+                    size="xs"
+                    variant="destructive"
+                    disabled={cancelling}
+                    onClick={handleCancel}
+                    title="中断安装（杀掉 npm / pnpm / git 进程树）"
+                  >
+                    {cancelling ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : (
+                      <Square className="size-3" />
+                    )}
+                    中断安装
+                  </Button>
+                )}
+              </div>
             </div>
             {/* 进度条：value 驱动 indicator 宽度 */}
             <Progress value={progress.percent} />

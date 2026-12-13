@@ -69,6 +69,8 @@ pub enum InstallPhase {
     Build,
     /// 完成
     Done,
+    /// 用户中断（安装未完成；与失败区分，避免被误报成"装好了"）
+    Cancelled,
 }
 
 impl InstallPhase {
@@ -79,6 +81,7 @@ impl InstallPhase {
             InstallPhase::Install => "install",
             InstallPhase::Build => "build",
             InstallPhase::Done => "done",
+            InstallPhase::Cancelled => "cancelled",
         }
     }
 }

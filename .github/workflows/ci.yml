@@ -86,5 +86,7 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --test mcp_pipeline_test
           cargo test --manifest-path src-tauri/Cargo.toml --test skill_write_pipeline_test
           cargo test --manifest-path src-tauri/Cargo.toml --test skill_import_pipeline_test
+          # 安装取消（BUG：安装无法中断）：真进程 + 真 taskkill，纯本地无外网
+          cargo test --manifest-path src-tauri/Cargo.toml --test install_cancel_test
           # TC-03：前后端 DTO 字段集合契约（纯源码对账，无网络/环境依赖）
           cargo test --manifest-path src-tauri/Cargo.toml --test contract_types_test
