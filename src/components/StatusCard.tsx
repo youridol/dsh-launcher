@@ -21,19 +21,23 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   createDesktopShortcut,
   createWebGuiWindow,
+  getBootDiagnosis,
   getDshStatus,
   getConfig,
   getInstalledVersion,
   getWebUrl,
+  installVersion,
   isDshManaged,
   listenVersionChanged,
   probeWebReady,
+  realignProfile,
   restartDsh,
   setEndpoint as saveEndpoint,
   startDsh,
   stopDsh,
   takeOverDsh,
   uninstallDsh,
+  type BootDiagnosis,
   type DshStatus as Status,
 } from "@/lib/tauri";
 import { toast } from "sonner";
@@ -41,6 +45,8 @@ import {
   Play,
   Square,
   RotateCw,
+  RefreshCw,
+  AlertTriangle,
   Activity,
   ExternalLink,
   MonitorUp,
@@ -79,6 +85,20 @@ function isValidHost(value: string): boolean {
   return v.includes(":") && /^[0-9a-fA-F:.]+$/.test(v);
 }
 
+/** 把启动失败诊断翻成一句可直接照着做的话（不展示原始 stderr，避免噪声）。 */
+function describeDiagnosis(d: BootDiagnosis): string {
+  switch (d.kind) {
+    case "versionMismatch":
+      return `profile 官方插件与运行时 ${d.runtime ?? "（未知）"} 的版本不一致，导致 ${d.pending} 个必需插件未激活。这是版本口径问题，重启无法修复。`;
+    case "configCorrupt":
+      return `profile 配置文件解析失败：${d.detail || "YAML 结构损坏"}。请修复配置文件后重试。`;
+    case "pluginDefect":
+      return `插件 ${d.package} 自身报错（不是版本不一致）。请在「插件」面板禁用它，或升级到兼容当前 dsh 的版本。`;
+    default:
+      return "未能从 dsh 启动输出中定位具体原因，请查看日志面板。";
+  }
+}
+
 export default function StatusCard() {
   const [status, setStatus] = useState<Status>("stopped");
   const [host, setHost] = useState("");
@@ -92,6 +112,9 @@ export default function StatusCard() {
   const [hasInstalled, setHasInstalled] = useState(false);
   // 卸载进行中（独立于启动/停止 busy，避免互斥）
   const [uninstallBusy, setUninstallBusy] = useState(false);
+  // 启动失败诊断（只读）与恢复动作进行中
+  const [diagnosis, setDiagnosis] = useState<BootDiagnosis | null>(null);
+  const [repairBusy, setRepairBusy] = useState(false);
 
   // —— 内嵌打开进度弹窗状态 ——
   // open-guide 弹窗：opening=true 展示中；stageIdx=当前阶段；err=失败信息（非空时展示失败态）
@@ -107,12 +130,11 @@ export default function StatusCard() {
 
   // 拉取状态
   const refresh = useCallback(async () => {
-    try {
-      const s = await getDshStatus();
-      setStatus(s);
-    } catch (e) {
-      console.error("获取状态失败", e);
-    }
+    const [s, d] = await Promise.allSettled([getDshStatus(), getBootDiagnosis()]);
+    if (s.status === "fulfilled") setStatus(s.value);
+    else console.error("获取状态失败", s.reason);
+    if (d.status === "fulfilled") setDiagnosis(d.value);
+    else console.error("获取启动诊断失败", d.reason);
   }, []);
 
   useEffect(() => {
@@ -516,6 +538,52 @@ export default function StatusCard() {
     }
   }
 
+  /** 恢复动作一：重装当前运行时（完整重跑官方插件对齐与三方校验）。
+   *
+   * 当前版本是语义版本，GitHub 通道安装需要原始 release tag（`dsh-v<semver>`）；
+   * npm 通道直接用语义版本。无法解析具体版本时引导到版本面板重装。
+   */
+  async function handleRepairRuntime() {
+    setRepairBusy(true);
+    try {
+      const raw = await getInstalledVersion();
+      if (!raw) {
+        toast.error("未检测到已安装的 dsh，请先在「版本管理」安装");
+        return;
+      }
+      const idx = raw.indexOf(":");
+      const channel = idx === -1 ? "" : raw.slice(0, idx);
+      const version = idx === -1 ? raw : raw.slice(idx + 1);
+      if ((channel !== "github" && channel !== "npm") || version === "已安装") {
+        toast.error("无法读取当前运行时版本，请到「版本管理」对当前版本点「重装/修复」");
+        return;
+      }
+      const target =
+        channel === "github" && !version.startsWith("dsh-v") ? `dsh-v${version}` : version;
+      const msg = await installVersion(channel, target);
+      toast.success(msg);
+      await refresh();
+    } catch (e) {
+      toast.error("重装当前运行时失败", { description: String(e) });
+    } finally {
+      setRepairBusy(false);
+    }
+  }
+
+  /** 恢复动作二：只重新对齐官方插件（对齐 → 收敛 → 三方校验，幂等可中断）。 */
+  async function handleRealign() {
+    setRepairBusy(true);
+    try {
+      const msg = await realignProfile();
+      toast.success(msg);
+      await refresh();
+    } catch (e) {
+      toast.error("重新对齐官方插件失败", { description: String(e) });
+    } finally {
+      setRepairBusy(false);
+    }
+  }
+
   /** 弹窗关闭（手动/成功后）时复位 busy 态 */
   function closeOpenGuide() {
     openSeq.current++; // 使进行中的流程失效（其后续 await 回来不再 setState）
@@ -617,6 +685,47 @@ export default function StatusCard() {
         </div>
 
         <Separator className="my-4" />
+
+        {/* 启动失败诊断（版本不一致 / 配置损坏 / 插件缺陷）+ 可执行恢复入口 */}
+        {diagnosis && diagnosis.kind !== "unknown" && !running && (
+          <>
+            <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="size-4 text-destructive" />
+                <span className="text-sm font-medium text-destructive">启动失败诊断</span>
+              </div>
+              <p className="break-words whitespace-pre-line text-xs text-muted-foreground">
+                {describeDiagnosis(diagnosis)}
+              </p>
+              {diagnosis.kind === "versionMismatch" && (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={repairBusy}
+                    onClick={() => void handleRepairRuntime()}
+                  >
+                    {repairBusy ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : (
+                      <RotateCw className="size-3" />
+                    )}
+                    重装当前运行时
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={repairBusy}
+                    onClick={() => void handleRealign()}
+                  >
+                    <RefreshCw className="size-3" /> 重新对齐官方插件
+                  </Button>
+                </div>
+              )}
+            </div>
+            <Separator className="my-4" />
+          </>
+        )}
 
         {/* Web GUI（原独立面板，整合至此） */}
         <div className="space-y-2">

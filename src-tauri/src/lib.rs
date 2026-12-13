@@ -375,6 +375,8 @@ pub fn run() {
             commands::version::get_installed_version,
             commands::version::install_version,
             commands::version::cancel_install,
+            commands::version::realign_profile,
+            commands::version::get_boot_diagnosis,
             commands::version::get_install_paths,
             commands::version::uninstall,
             commands::logs::list_logs,

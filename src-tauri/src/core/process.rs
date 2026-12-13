@@ -10,6 +10,8 @@
 use crate::core::command;
 use crate::core::logging::{LogLevel, LogSource, Logger};
 use crate::core::port;
+use crate::core::runtime_install::SemanticVersion;
+use serde::Serialize;
 use std::io::Read;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -70,6 +72,8 @@ pub struct ProcessManager {
     last_inactive_signature: Arc<Mutex<Option<String>>>,
     /// 本轮启动的审查结果（供对账线程消费；请求位置位时必为 `Some`）
     pending_inactive_report: Arc<Mutex<Option<InactiveReport>>>,
+    /// 最近一次启动失败诊断（进程内缓存，只读展示，不落盘）
+    last_boot_diagnosis: Arc<Mutex<Option<BootDiagnosis>>>,
     /// 生命周期操作互斥锁：保证同一时刻只有一个 start/stop/restart 在执行
     /// （防止多线程并发调用导致双进程/双杀竞态）
     op_lock: Mutex<()>,
@@ -135,6 +139,138 @@ pub struct InactiveReport {
 /// 明细摘要保留的条目行上限（防淹没日志；dsh 汇总行已给出总数）
 const INACTIVE_DETAIL_MAX: usize = 16;
 
+/// 启动失败诊断结论（只读归类，供状态卡展示与恢复动作引导）。
+///
+/// 关键语义：`VersionMismatch` 是**版本口径问题**，不得被当作插件自身缺陷
+/// 自动隔离，也不得靠「重启一次」处置——重启不会改变版本不一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum BootDiagnosis {
+    /// profile 官方插件与当前运行时版本不一致（插件被禁用 / 必需服务无提供者）
+    VersionMismatch {
+        /// 当前运行时语义版本（无法确定时为 None）
+        runtime: Option<String>,
+        /// dsh 报告的必需插件未激活数量（解析不到时统计条目行）
+        pending: usize,
+        /// stderr 尾部摘要（供日志/界面定位）
+        detail: String,
+    },
+    /// profile 配置文件解析失败
+    ConfigCorrupt { detail: String },
+    /// 某插件自身报错（真因在该插件，不在版本对齐）
+    PluginDefect { package: String },
+    /// 无足够证据（stderr 为空或不匹配已知特征）：不推断、不自动处置
+    Unknown,
+}
+
+/// 纯函数：按 stderr 特征归类启动失败。
+///
+/// 判据优先级（先排除「不可能是插件缺陷」的类别）：
+/// 1. `failed to parse` → 配置损坏；
+/// 2. `is incompatible with dsh` 或 `did not activate` + required/pending →
+///    运行时版本不一致；
+/// 3. `<id> (<pkg>): <Error>` → 插件自身缺陷；
+/// 4. 其余 → Unknown（保持只读，不做无依据推断）。
+pub fn diagnose_boot_failure(
+    stderr_tail: &str,
+    runtime: Option<&SemanticVersion>,
+) -> BootDiagnosis {
+    let text = stderr_tail.trim();
+    if text.is_empty() {
+        return BootDiagnosis::Unknown;
+    }
+    if text.contains("failed to parse") {
+        return BootDiagnosis::ConfigCorrupt {
+            detail: first_line_containing(text, "failed to parse"),
+        };
+    }
+    let has_incompatible = text.contains("is incompatible with dsh");
+    let has_inactive = text.contains("did not activate");
+    let looks_like_version = has_incompatible
+        || (has_inactive && (text.contains("required plugins did not activate") || text.contains("(required)")));
+    if looks_like_version {
+        return BootDiagnosis::VersionMismatch {
+            runtime: runtime.map(|v| v.to_string()),
+            pending: required_pending_count(text),
+            detail: tail_excerpt(text),
+        };
+    }
+    if let Some(package) = extract_defect_package(text) {
+        return BootDiagnosis::PluginDefect { package };
+    }
+    BootDiagnosis::Unknown
+}
+
+/// 提取第一条包含指定片段的原始行（已 trim），用于诊断 detail。
+fn first_line_containing(text: &str, needle: &str) -> String {
+    text.lines()
+        .find(|line| line.contains(needle))
+        .map(|line| line.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// stderr 尾部摘要：最多 2000 字符，避免诊断载荷无限增长。
+fn tail_excerpt(text: &str) -> String {
+    text.chars().take(2000).collect()
+}
+
+/// 解析 dsh 报告的「必需插件未激活」数量；解析不到时统计 pending 条目行。
+fn required_pending_count(text: &str) -> usize {
+    for line in text.lines() {
+        if let Some(index) = line.find("required plugins did not activate") {
+            // 汇总行形如 `dsh: startup failed: 2 required plugins did not activate`
+            // ——数字与关键词之间有一个空格，必须先去掉尾部空白再回溯数字。
+            let prefix = line[..index].trim_end();
+            let digits: String = prefix
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if let Ok(count) = digits.parse::<usize>() {
+                if count > 0 {
+                    return count;
+                }
+            }
+        }
+    }
+    text.lines()
+        .filter(|line| line.contains("waiting for services") || line.contains("): pending"))
+        .count()
+}
+
+/// 从 `<id> (<pkg>): <Error>` 形态的条目行提取插件包名。
+fn extract_defect_package(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(close) = line.find("): ") else {
+            continue;
+        };
+        let rest = &line[close + 4..];
+        if !rest.contains("Error") {
+            continue;
+        }
+        let Some(open) = line[..close].rfind('(') else {
+            continue;
+        };
+        let package = line[open + 1..close].trim();
+        if !package.is_empty() {
+            return Some(package.to_string());
+        }
+    }
+    None
+}
+
+/// 读取本次启动 dsh stderr 的尾部 32KB（诊断与归因共用的唯一读取实现）。
+pub(crate) fn dsh_stderr_tail() -> String {
+    let text = std::fs::read_to_string(dsh_stderr_path()).unwrap_or_default();
+    let chars: Vec<char> = text.chars().collect();
+    let start = chars.len().saturating_sub(32 * 1024);
+    chars[start..].iter().collect()
+}
+
 /// 取锁并容忍中毒：与仓库其它模块（`commands/config.rs`、`plugin/managed.rs`、
 /// `plugin/mod.rs` 的 `in_flight`）的 `unwrap_or_else(|e| e.into_inner())` 语义一致。
 ///
@@ -163,6 +299,7 @@ impl ProcessManager {
             pending_restart_count: Arc::new(AtomicU32::new(0)),
             last_inactive_signature: Arc::new(Mutex::new(None)),
             pending_inactive_report: Arc::new(Mutex::new(None)),
+            last_boot_diagnosis: Arc::new(Mutex::new(None)),
             op_lock: Mutex::new(()),
         }
     }
@@ -186,6 +323,12 @@ impl ProcessManager {
     pub fn web_url(&self) -> String {
         self.web_url.lock().map(|u| u.clone()).unwrap_or_default()
     }
+
+    /// 最近一次启动失败诊断（只读；无缓存返回 None）。
+    pub fn last_boot_diagnosis(&self) -> Option<BootDiagnosis> {
+        lock_or_recover(&self.last_boot_diagnosis).clone()
+    }
+
 
     /// 当前 dsh 是否由本启动器**托管**（`pid != 0`）。
     ///
@@ -498,6 +641,8 @@ impl ProcessManager {
         // `consume_pending_restart_request`），不再是无条件生命周期累计。
         self.pending_restart_requested.store(false, Ordering::SeqCst);
         *lock_or_recover(&self.pending_inactive_report) = None;
+        // 新一轮启动：清空上一轮启动失败诊断（启动成功后旧结论不得残留）。
+        *lock_or_recover(&self.last_boot_diagnosis) = None;
         // v0.5.4（启动时序修复）：清空**上一轮** dsh 的 token 内存与缓存。
         // 此前 start 不清 last-web-url 缓存：冷启动/异常退出后重启时旧缓存残留，
         // 前端 waitForWebUrl 经 get_web_url 兜底读到旧 token 秒回 → 内嵌窗口在
@@ -750,6 +895,7 @@ impl ProcessManager {
         let pid_arc = Arc::clone(&self.pid);
         let restart_request = Arc::clone(&self.pending_restart_requested);
         let report_slot = Arc::clone(&self.pending_inactive_report);
+        let diag_arc = Arc::clone(&self.last_boot_diagnosis);
         thread::spawn(move || {
             // 最多等 8 秒（dsh 冷启动 + 插件加载）——仅用于快速识别"启动即崩"
             let deadline = Instant::now() + Duration::from_secs(8);
@@ -782,6 +928,11 @@ impl ProcessManager {
                             // 对账线程按签名判定（同因 => 持久性故障，不重启；
                             // 见 consume_pending_restart_request）。误导性文案会让用户以
                             // 为启动器在正常修复，从而不去看插件错在哪里。
+                            let tail = dsh_stderr_tail();
+                            let runtime = crate::core::runtime_install::resolve_current_runtime_version()
+                                .ok();
+                            let diagnosis = diagnose_boot_failure(&tail, runtime.as_ref());
+                            *lock_or_recover(&diag_arc) = Some(diagnosis.clone());
                             logger.log(
                                 LogSource::Launcher,
                                 LogLevel::Error,
@@ -793,32 +944,67 @@ impl ProcessManager {
                             // 只置请求位；执行在对账线程（Arc<Self> 持有者）里完成，
                             // 探活线程本身无法直接调用 restart（&self 不能 move 进线程）。
                             *lock_or_recover(&report_slot) = Some(report);
-                            restart_request.store(true, Ordering::SeqCst);
+                            match &diagnosis {
+                                BootDiagnosis::VersionMismatch {
+                                    runtime, pending, ..
+                                } => {
+                                    logger.log(
+                                        LogSource::Launcher,
+                                        LogLevel::Error,
+                                        &format!(
+                                            "启动失败诊断：profile 官方插件与运行时版本不一致（运行时 {}，{pending} 个必需插件未激活）；重启无法修复，不自动重启。恢复：在「版本管理」对当前版本点「重装/修复」，或在状态卡点「重新对齐官方插件」。",
+                                            runtime.as_deref().unwrap_or("未知")
+                                        ),
+                                    );
+                                }
+                                _ => {
+                                    restart_request.store(true, Ordering::SeqCst);
+                                }
+                            }
                         }
                     }
                     return;
                 }
                 if !alive {
-                    // 进程已退出且端口未监听：启动即崩，尝试归因并隔离不兼容插件
+                    // 进程已退出且端口未监听：启动即崩，先做只读诊断再决定是否归因。
                     logger.log(
                         LogSource::Launcher,
                         LogLevel::Warn,
-                        "dsh 进程启动后即退出且端口未监听，尝试归因不兼容插件…",
+                        "dsh 进程启动后即退出且端口未监听，尝试诊断启动失败原因…",
                     );
-                    match crate::core::plugin::handle_boot_failure(&logger) {
-                        Some(package) => {
-                            logger.log(
-                                LogSource::Launcher,
-                                LogLevel::Info,
-                                &format!("已隔离不兼容插件（{package}，禁用其行）；请再次点击启动"),
-                            );
-                        }
-                        None => {
-                            logger.log(
-                                LogSource::Launcher,
-                                LogLevel::Error,
-                                "自动归因未命中具体插件（不做任何自动卸载）；请在“插件”面板中逐个禁用排查",
-                            );
+                    let tail = dsh_stderr_tail();
+                    let runtime =
+                        crate::core::runtime_install::resolve_current_runtime_version().ok();
+                    let diagnosis = diagnose_boot_failure(&tail, runtime.as_ref());
+                    *lock_or_recover(&diag_arc) = Some(diagnosis.clone());
+                    if let BootDiagnosis::VersionMismatch {
+                        runtime, pending, ..
+                    } = &diagnosis
+                    {
+                        logger.log(
+                            LogSource::Launcher,
+                            LogLevel::Error,
+                            &format!(
+                                "启动失败诊断：profile 官方插件与运行时版本不一致（运行时 {}，{pending} 个必需插件未激活）。这不是插件自身缺陷，不会自动禁用任何插件；重启也无法修复。恢复：在「版本管理」对当前版本点「重装/修复」，或在状态卡点「重新对齐官方插件」。",
+                                runtime.as_deref().unwrap_or("未知")
+                            ),
+                        );
+                    } else {
+                        match crate::core::plugin::handle_boot_failure(&logger) {
+                            Some(package) => {
+                                logger.log(
+                                    LogSource::Launcher,
+                                    LogLevel::Info,
+                                    &format!("已隔离不兼容插件（{package}，禁用其行）；请再次点击启动"),
+                                );
+                            }
+                            None => {
+                                logger.log(
+                                    LogSource::Launcher,
+                                    LogLevel::Error,
+                                    "自动归因未命中具体插件（不做任何自动卸载）；请在“插件”面板中逐个禁用排查",
+                                );
+                            }
                         }
                     }
                     // 无论是否修复，本次启动的进程已死：状态复位
@@ -859,6 +1045,7 @@ impl ProcessManager {
         let self_pid = Arc::clone(&self.pid);
         let self_url = Arc::clone(&self.web_url);
         let cleanup_url = Arc::clone(&self.web_url);
+        let diag_arc = Arc::clone(&self.last_boot_diagnosis);
 
         thread::spawn(move || {
             // 从共享句柄取走所有权（stop 通过 try_wait 探测，取走前 stop 已可能拿到引用）
@@ -905,6 +1092,41 @@ impl ProcessManager {
             // 状态/端口/URL（restart 场景的竞态）。
             let still_owner = *lock_or_recover(&self_pid) == pid;
             if still_owner {
+                // 任何时点退出都要审查（spec 5.5.3）：启动探活窗口之外崩溃同样留下诊断。
+                let abnormal = match &wait_res {
+                    Ok(status) => !status.success(),
+                    Err(_) => true,
+                };
+                if abnormal {
+                    let tail = dsh_stderr_tail();
+                    let runtime =
+                        crate::core::runtime_install::resolve_current_runtime_version().ok();
+                    let diagnosis = diagnose_boot_failure(&tail, runtime.as_ref());
+                    *lock_or_recover(&diag_arc) = Some(diagnosis.clone());
+                    match &diagnosis {
+                        BootDiagnosis::VersionMismatch {
+                            runtime, pending, ..
+                        } => logger.log(
+                            LogSource::Launcher,
+                            LogLevel::Error,
+                            &format!(
+                                "启动失败诊断：profile 官方插件与运行时版本不一致（运行时 {}，{pending} 个必需插件未激活）；重启无法修复。恢复：重装/修复当前版本，或重新对齐官方插件。",
+                                runtime.as_deref().unwrap_or("未知")
+                            ),
+                        ),
+                        BootDiagnosis::ConfigCorrupt { detail } => logger.log(
+                            LogSource::Launcher,
+                            LogLevel::Error,
+                            &format!("启动失败诊断：profile 配置损坏（{detail}），请修复配置文件后重试。"),
+                        ),
+                        BootDiagnosis::PluginDefect { package } => logger.log(
+                            LogSource::Launcher,
+                            LogLevel::Warn,
+                            &format!("启动失败诊断：插件 {package} 自身报错，请在插件面板禁用或升级它。"),
+                        ),
+                        BootDiagnosis::Unknown => {}
+                    }
+                }
                 // 更新状态（若 stop() 已置 Stopping，这里不覆盖）
                 let mut s = lock_or_recover(&status_arc);
                 if *s != DshStatus::Stopping {
@@ -951,6 +1173,21 @@ impl ProcessManager {
             return;
         }
         let report = lock_or_recover(&self.pending_inactive_report).take();
+        // 版本不一致类失败重启无效：首轮即输出诊断与恢复动作，不消耗重启次数。
+        if let Some(BootDiagnosis::VersionMismatch {
+            runtime, pending, ..
+        }) = self.last_boot_diagnosis()
+        {
+            self.logger.log(
+                LogSource::Launcher,
+                LogLevel::Error,
+                &format!(
+                    "启动失败诊断：profile 官方插件与运行时版本不一致（运行时 {}，{pending} 个必需插件未激活）；不触发自动重启。恢复：在「版本管理」对当前版本点「重装/修复」，或在状态卡点「重新对齐官方插件」。",
+                    runtime.as_deref().unwrap_or("未知")
+                ),
+            );
+            return;
+        }
         let signature = report.as_ref().map(|report| report.signature.clone());
         // 是否与上轮同因（签名完全相同）
         let same_as_last = match (&signature, &*lock_or_recover(&self.last_inactive_signature)) {

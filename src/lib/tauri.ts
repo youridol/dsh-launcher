@@ -183,6 +183,46 @@ export function installVersion(channel: string, version: string): Promise<string
   return invoke("install_version", { channel, version });
 }
 
+/** 单包三方版本对照（对应 Rust PackageMismatch） */
+export interface PackageMismatch {
+  package: string;
+  declared: string;
+  installed: string | null;
+  runtime: string;
+}
+
+/** 安装后一致性结论（对应 Rust ConsistencyReport） */
+export interface ConsistencyReport {
+  consistent: boolean;
+  mismatches: PackageMismatch[];
+}
+
+/**
+ * 启动失败诊断（对应 Rust BootDiagnosis，内部标签 `kind`）。
+ *
+ * `versionMismatch` 表示 profile 官方插件与运行时版本不一致——只诊断、不隔离，
+ * 恢复动作是「重装当前运行时」或「重新对齐官方插件」。
+ */
+export type BootDiagnosis =
+  | { kind: "versionMismatch"; runtime: string | null; pending: number; detail: string }
+  | { kind: "configCorrupt"; detail: string }
+  | { kind: "pluginDefect"; package: string }
+  | { kind: "unknown" };
+
+/**
+ * 重新对齐 profile 官方插件（对齐 → 收敛 → 三方校验）。
+ *
+ * 幂等、可中断；只解决版本不一致，不重装运行时本体。
+ */
+export function realignProfile(): Promise<string> {
+  return invoke("realign_profile");
+}
+
+/** 读取最近一次启动失败诊断（只读；无缓存返回 null） */
+export function getBootDiagnosis(): Promise<BootDiagnosis | null> {
+  return invoke("get_boot_diagnosis");
+}
+
 /**
  * 中断当前安装任务（BUG：安装无法中断）
  *

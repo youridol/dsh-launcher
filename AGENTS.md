@@ -27,7 +27,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 | IPC 封装 | `src/lib/tauri.ts` | 与 Rust 命令一一对应的类型化封装 |
 | 前端入口 | `src/main.tsx` 至 `src/App.tsx` | 界面渲染与交互 |
 
-当前规模（2026-12-13 取证）：Rust `src-tauri/src/` 52 文件 26365 行；前端 `src/` 32 文件 7427 行；`src-tauri/tests/` 26 文件 4847 行；Tauri 命令 58 个（`lib.rs` 的 `generate_handler!` 与 `src/lib/tauri.ts` 的 invoke 封装都是 58，实测相等）；事件 7 个：`log://line`（常量定义在 `core/logging.rs::LOG_EVENT`），`install://progress`、`version://changed`、`toolchain://changed`、`plugin://changed`、`skill://changed`、`mcp://changed`（常量在 `core/events.rs`）。
+当前规模（2026-12-13 取证）：Rust `src-tauri/src/` 53 文件 29301 行；前端 `src/` 35 文件 8929 行；`src-tauri/tests/` 27 文件 5559 行；Tauri 命令 60 个（`lib.rs` 的 `generate_handler!` 与 `src/lib/tauri.ts` 的 invoke 封装都是 60，实测相等）；事件 7 个：`log://line`（常量定义在 `core/logging.rs::LOG_EVENT`），`install://progress`、`version://changed`、`toolchain://changed`、`plugin://changed`、`skill://changed`、`mcp://changed`（常量在 `core/events.rs`）。
 
 `core/plugin/` 子树分工是强制的：
 
@@ -103,7 +103,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 
 ## 三、发布版本规范
 
-版本号采用十进一递进，不是语义化版本（ADR-0004）：`X.Y.Z` 递增时 `Z` 加一，`Z` 过 9 则 `Y` 加一、`Z` 归零，`Y` 过 9 进 `X`。当前版本 `0.9.23`（2026-12-13 取证）。
+版本号采用十进一递进，不是语义化版本（ADR-0004）：`X.Y.Z` 递增时 `Z` 加一，`Z` 过 9 则 `Y` 加一、`Z` 归零，`Y` 过 9 进 `X`。当前版本 `0.9.24`（2026-12-13 取证）。
 
 版本号必须同步五个文件、六处位置且全部一致：
 
@@ -157,7 +157,7 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 | GitHub 通道安装后必须无条件跟随一次 `dsh plugin install` 收敛；插件声明了 `dsh.bundle` 却未被对账进 `dsh.profile.bundles` 时必须重试收敛，仍不生效则回滚 | `core/github.rs`、`core/plugin/mod.rs` |
 | 安装取消只有一套原语：全局单槽位 + 取消令牌 + RAII 释放；任何长任务（npm/pnpm/git/dsh）都必须接受令牌，置位后 200ms 内杀进程树并返回 `cancelled`，不得只在界面置灰 | `core/install_task.rs`、`core/stream.rs`、`core/command.rs` |
 | git 认证头的唯一实现（`basic` + `x-access-token` base64），且认证被拒必须自动匿名重试一次；Token 形态判定只有一份 | `core/github.rs::git_auth_header_for`、`core/config.rs::looks_like_github_token` |
-| 运行时与 profile 的版本对齐只有一份实现（Node 引擎闸门 / 官方包对齐 / 收敛 / 校验）；任何通道安装后都必须走完这四步 | `core/runtime_install.rs` |
+| 版本口径与运行时对齐只有一份实现：通道标识归一化（`dsh-v…`→语义版本）、Node 三态闸门、官方包对齐、收敛、三方校验（manifest 声明==运行时 && 已装==声明）全部落此处；任何通道安装后必须走完且任一步失败即停；启动失败诊断分类唯一实现在 `core/process.rs::diagnose_boot_failure` | `core/runtime_install.rs`、`core/process.rs` |
 | 安装顺序固定：**先 Node 闸门，后停 dsh**。装不了的版本不得先把用户正在用的 dsh 停掉 | `commands/version.rs::run_install` |
 | Node 归属与「用哪一份 node」只有一份判定（内置副本优先）；**外部安装的 Node 一律不得删除**，拒绝必须发生在停 dsh 之前 | `core/toolchain.rs::{NodeOwner,node_owner,plan_uninstall_node,choose_node_exe,effective_node_exe}` |
 
@@ -207,13 +207,13 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 
 ## 六、测试要求
 
-单元测试：`cargo test --lib`，当前 **297 项**通过（2026-12-13 实测）。
+单元测试：`cargo test --lib`，当前 **301 项**通过（2026-12-13 实测）。
 
-集成测试共 **26 个文件 100 项**，其中 7 项带 `#[ignore]`（夜间跑），本地 `cargo test --tests` 实测 **93 项通过、0 失败**（2026-12-13 实测）。其中 **14 个文件在 CI 门禁内**：`config_default_test`、`tray_icon_test`、`concurrency_test`、`icon_window_test`、`path_inject_test`、`github_channel_state_test`、`version_sync_test`、`part_b_compliance_test`、`plugin_pipeline_test`、`mcp_pipeline_test`、`skill_write_pipeline_test`、`skill_import_pipeline_test`、`contract_types_test`、`install_cancel_test`（v0.9.20 新接入）。
+集成测试共 **27 个文件 113 项**，其中 7 项带 `#[ignore]`（夜间跑），本地 `cargo test --tests` 实测 **106 项通过、0 失败**（2026-12-13 实测）。其中 **14 个文件在 CI 门禁内**：`config_default_test`、`tray_icon_test`、`concurrency_test`、`icon_window_test`、`path_inject_test`、`github_channel_state_test`、`version_sync_test`、`part_b_compliance_test`、`plugin_pipeline_test`、`mcp_pipeline_test`、`skill_write_pipeline_test`、`skill_import_pipeline_test`、`contract_types_test`、`install_cancel_test`（v0.9.20 新接入）。
 
 两条锁关键路径的测试：`install_cancel_test`（3 项）用**真实进程**锁住「置位后进程树被杀、返回 cancelled」；`path_inject_test`（6 项）锁住「内置 Node 副本必须注入子进程 PATH 并排在最前」与反向哨兵「没内置副本不得改写 PATH」。
 
-**3 个未接入任何流水线（已知缺口）**：`startup_inactive_entries_test`、`hmr_reload_test`、`plugin_unaddressable_disable_test`。`ci.yml` 与 `nightly.yml` 均无引用，只在本地手工跑。这 3 个恰是锁最近三版行为的关键测试，接线属待办。
+**4 个未接入任何流水线（已知缺口）**：`startup_inactive_entries_test`、`hmr_reload_test`、`plugin_unaddressable_disable_test`、`runtime_align_test`。`ci.yml` 与 `nightly.yml` 均无引用，只在本地手工跑。这 4 个恰是锁最近几版行为的关键测试，接线属待办。
 
 其中三个用**真实快照锁行为**，改对应逻辑时必须同步看：
 
@@ -240,7 +240,7 @@ $env:DSH_LAUNCHER_E2E=1; cargo test --manifest-path src-tauri/Cargo.toml --test 
 
 测试失败处理：先复现并定位根因，没有证据不允许改代码。修复前按 `[问题定位]`、`[关键日志证据]`、`[解决方案设计]` 三段写预案；修复后按复现步骤回归验证，回复附验证结果。禁止 mock、伪造数据或仅为让测试通过的处理方式。
 
-**验证基线（v0.9.23，2026-12-13 实测）**：两个 tsc 检查退出码 0；`npm run build` 成功；版本一致性六处 `0.9.23`；`cargo check --all-targets` 零错误（仅 `mcp_pipeline_test` 一条既有命名警告）；297 项单元测试 + 26 个集成测试文件（执行 94 项）全部通过；工具链面板几何回归 15/15；布局回归 33/33、CSP 回归 8/8（本轮重跑通过）；`npm run tauri build` 产出 `dsh-launcher_0.9.23_x64-setup.exe`。
+**验证基线（v0.9.24，2026-12-13 实测）**：两个 tsc 检查退出码 0；`npm run build` 成功；版本一致性六处 `0.9.24`；`cargo check --all-targets` 零错误（仅 `mcp_pipeline_test` 一条既有命名警告）；301 项单元测试 + 27 个集成测试文件（执行 106 项）全部通过；新增 `runtime_align_test` 12 项（含「双边一致但运行时不一致必失败」反向哨兵）；工具链面板几何回归 15/15、CSP 回归 8/8（本轮重跑通过）；布局回归本轮未重跑；`npm run tauri build` 产出 `dsh-launcher_0.9.24_x64-setup.exe`。
 
 ## 七、常见任务
 

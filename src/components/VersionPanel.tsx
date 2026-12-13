@@ -401,18 +401,18 @@ export default function VersionPanel() {
                     size="xs"
                     variant={isCur ? "ghost" : "secondary"}
                     className="shrink-0"
-                    disabled={busy || isCur}
+                    disabled={busy}
                     onClick={() => handleInstall(v.channel, v.version)}
                     title={
                       isCur
-                        ? "当前版本"
+                        ? "重装/修复当前版本（完整重跑官方插件对齐与三方校验）"
                         : v.channel !== active
                           ? `切换到 ${v.channel} 通道（自动卸载当前通道）`
                           : "安装此版本"
                     }
                   >
                     {busy && <Loader2 className="size-3 animate-spin" />}
-                    {isCur ? "当前版本" : v.channel !== active ? "切换安装" : "安装"}
+                    {isCur ? "重装/修复" : v.channel !== active ? "切换安装" : "安装"}
                   </Button>
                 </div>
               );

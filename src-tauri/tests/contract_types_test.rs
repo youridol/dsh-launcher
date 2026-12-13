@@ -247,6 +247,17 @@ const PAIRS: &[(&str, &str, &str)] = &[
         "InstallPaths",
         "InstallPaths",
     ),
+    // ---- runtime_install（v0.9.24 版本口径 / 三方校验）----
+    (
+        "src-tauri/src/core/runtime_install.rs",
+        "PackageMismatch",
+        "PackageMismatch",
+    ),
+    (
+        "src-tauri/src/core/runtime_install.rs",
+        "ConsistencyReport",
+        "ConsistencyReport",
+    ),
     // ---- plugin（ADR-0005）----
     ("src-tauri/src/core/plugin/mod.rs", "OpResult", "OpResult"),
     ("src-tauri/src/core/plugin/mod.rs", "RowView", "RowView"),

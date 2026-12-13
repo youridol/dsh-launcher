@@ -1780,54 +1780,69 @@ pub fn repair(
 
 /// 启动崩溃归因与自动隔离（取代硬编码的 dshmarket 卸载，ADR-0005 D12）。
 ///
-/// 策略：读 dsh stderr 尾部 → 在注册表里找名字出现在 stderr 中的**非受保护**插件 →
-/// 禁用其行（可逆、可热重载）并标记 `quarantine`；找不到就只给出排查指引，
-/// **绝不自动卸载任何插件**。
+/// 策略（v0.9.24 版本口径修订）：
+/// 1. 先做只读诊断分类（`process::diagnose_boot_failure`）；
+/// 2. **版本不一致**只输出诊断与恢复动作，**不隔离任何插件、不改启停状态**——
+///    这是 profile ↔ 运行时版本问题，禁用插件既无效又破坏用户配置；
+/// 3. **配置损坏**给出修复入口（不归因插件）；
+/// 4. 仅**插件自身报错**才自动隔离（禁用其行），且可逆、可热重载。
 /// @returns 被隔离的包名（未命中返回 None）
 pub fn handle_boot_failure(logger: &Arc<Logger>) -> Option<String> {
-    let stderr = std::fs::read_to_string(crate::core::process::dsh_stderr_path())
-        .unwrap_or_default();
-    // 只取尾部 32KB，避免大文件拖慢启动路径
-    let tail: String = {
-        let chars: Vec<char> = stderr.chars().collect();
-        let start = chars.len().saturating_sub(32 * 1024);
-        chars[start..].iter().collect()
-    };
+    let tail = crate::core::process::dsh_stderr_tail();
     if tail.trim().is_empty() {
         logger.warn("dsh stderr 为空，无法归因启动失败原因");
         return None;
     }
-    // BUG-3（v0.9.8）：配置文件解析失败 ≠ 插件不兼容。
-    // 此前 dsh 因 cordis.patch.yml 损坏而启动失败时，这里仍做插件名匹配，
-    // 匹配不到就报「请在插件面板逐个禁用排查」——把用户引向完全错误的方向
-    //（2026-09-16 实测：用户照着提示禁用插件一小时无果，真实病根是配置文件）。
-    // 现在先识别解析类错误，直接给出精确诊断与修复入口。
-    if tail.contains("failed to parse overlay") || tail.contains("failed to parse") {
-        let patch_hint = dshhome::profile_patch_path(dshhome::MANAGED_PROFILE)
-            .ok()
-            .and_then(|path| {
-                inspect_patch_file(&path).map(|reason| (path, reason))
-            });
-        match patch_hint {
-            Some((path, reason)) => {
-                logger.error(&format!(
-                    "启动失败：profile 配置文件结构损坏（{reason}）；文件 {}。                     请在插件面板点击「修复配置文件」（自动备份后重建），或手工修复后重试。                     这不是插件不兼容，无需逐个禁用插件。",
-                    path.display()
-                ));
+    let runtime = crate::core::runtime_install::resolve_current_runtime_version().ok();
+    let diagnosis = crate::core::process::diagnose_boot_failure(&tail, runtime.as_ref());
+    match diagnosis {
+        crate::core::process::BootDiagnosis::ConfigCorrupt { .. } => {
+            // BUG-3（v0.9.8）：配置文件解析失败 ≠ 插件不兼容。
+            let patch_hint = dshhome::profile_patch_path(dshhome::MANAGED_PROFILE)
+                .ok()
+                .and_then(|path| inspect_patch_file(&path).map(|reason| (path, reason)));
+            match patch_hint {
+                Some((path, reason)) => {
+                    logger.error(&format!(
+                        "启动失败：profile 配置文件结构损坏（{reason}）；文件 {}。                     请在插件面板点击「修复配置文件」（自动备份后重建），或手工修复后重试。                     这不是插件不兼容，无需逐个禁用插件。",
+                        path.display()
+                    ));
+                }
+                None => {
+                    logger.error(
+                        "启动失败：dsh 报告配置文件解析错误（failed to parse）。                     请检查 ~/.dsh/profiles/web/cordis.patch.yml 与 ~/.dsh/cordis.patch.yml 的 YAML 结构；                     这不是插件不兼容，无需逐个禁用插件。",
+                    );
+                }
             }
-            None => {
-                logger.error(
-                    "启动失败：dsh 报告配置文件解析错误（failed to parse）。                     请检查 ~/.dsh/profiles/web/cordis.patch.yml 与 ~/.dsh/cordis.patch.yml 的 YAML 结构；                     这不是插件不兼容，无需逐个禁用插件。",
-                );
-            }
+            None
         }
-        return None;
+        crate::core::process::BootDiagnosis::VersionMismatch {
+            runtime, pending, ..
+        } => {
+            logger.error(&format!(
+                "启动失败诊断：profile 官方插件与当前运行时版本不一致（运行时 {}，{pending} 个必需插件未激活）。这不是插件自身缺陷，**不会自动禁用任何插件**；重启也无法修复。恢复：在「版本管理」对当前版本点「重装/修复」，或在状态卡点「重新对齐官方插件」。",
+                runtime.as_deref().unwrap_or("未知")
+            ));
+            None
+        }
+        crate::core::process::BootDiagnosis::PluginDefect { package } => {
+            isolate_plugin(&package, logger)
+        }
+        crate::core::process::BootDiagnosis::Unknown => {
+            let package = attribute_from_stderr_tail(logger)?;
+            isolate_plugin(&package, logger)
+        }
     }
-    let package = attribute_from_stderr_tail(logger)?;
+}
+
+/// 隔离指定插件（禁用其行并标记 `quarantine`）。
+///
+/// 只允许由「插件自身报错」诊断驱动；版本不一致与配置损坏不得走到这里。
+fn isolate_plugin(package: &str, logger: &Arc<Logger>) -> Option<String> {
     logger.warn(&format!(
         "启动失败：stderr 命中插件 {package}，尝试隔离（禁用其行）…"
     ));
-    match set_state(dshhome::MANAGED_PROFILE, &package, false, logger) {
+    match set_state(dshhome::MANAGED_PROFILE, package, false, logger) {
         Ok(_) => {
             let mut registry = Registry::load(dshhome::MANAGED_PROFILE);
             if let Some(record) = registry
@@ -1840,7 +1855,7 @@ pub fn handle_boot_failure(logger: &Arc<Logger>) -> Option<String> {
             if let Err(e) = registry.save() {
                 logger.warn(&format!("保存插件注册表失败: {e}"));
             }
-            Some(package)
+            Some(package.to_string())
         }
         Err(error) => {
             logger.warn(&format!("隔离 {package} 失败: {error}"));

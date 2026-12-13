@@ -15,19 +15,16 @@ use crate::core::github as core_github;
 use crate::core::install_task::CancelToken;
 use crate::core::logging::LogLevel;
 use crate::core::runtime_install;
+use crate::core::runtime_install::{
+    normalize_runtime_version, Channel, ChannelVersionId, EngineGate,
+};
 use crate::core::stream;
 use crate::AppState;
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::State;
 
-/// 通道枚举
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Channel {
-    Npm,
-    Github,
-}
+// 通道枚举的唯一实现下沉到 core（commands 只复用，不另立版本口径）。
 
 /// 一个可用版本
 #[derive(Debug, Clone, Serialize)]
@@ -168,11 +165,11 @@ pub fn cancel_install(state: State<'_, AppState>) -> bool {
 /// 安装编排（同步、在后台线程执行）
 ///
 /// 顺序固定，每一步失败都有明确归属：
-/// 1. 停 dsh（ADR-0002）
-/// 2. **Node 引擎闸门**：不满足直接失败（装完也起不来，早说是本分）
-/// 3. 安装本体（npm / GitHub），全程可中断
-/// 4. profile 官方插件对齐 → 收敛 → 校验（BUG：装不上 0.3.0-alpha.1）
-/// 5. 广播版本变更
+/// 0. **归一化**：通道标识 → 语义版本（后续比较/查询/对齐只用语义版本）
+/// 1. **Node 引擎闸门**：不满足直接失败，且发生在停止 dsh 之前
+/// 2. 安装本体（npm / GitHub），全程可中断
+/// 3. profile 官方插件对齐 → 收敛 → 三方校验（**任一步失败即停，不降级**）
+/// 4. 广播版本变更
 fn run_install(
     app: &tauri::AppHandle,
     logger: &Arc<crate::core::logging::Logger>,
@@ -181,18 +178,19 @@ fn run_install(
     version: &str,
     cancel: &CancelToken,
 ) -> Result<String, String> {
-    if channel != "npm" && channel != "github" {
-        return Err(format!("未知通道: {channel}"));
-    }
+    let channel_enum = Channel::parse(channel)?;
+    // 归一化先行：GitHub tag `dsh-v0.3.0-rc.1` → `0.3.0-rc.1`；失败即终止。
+    let runtime = normalize_runtime_version(channel_enum, &ChannelVersionId::new(version))?;
+    logger.info(&format!("通道版本标识 {version} 归一化为语义版本 {runtime}"));
 
     // 1. Node 引擎闸门：两个通道都先查（engines 与通道无关，查 npm 元数据最快）。
     //    必须排在"停 dsh"**之前**：装不了就别把用户正在用的 dsh（以及它托管的
     //    浏览器页面）先停掉，白停一次是纯损失。
-    let engine = runtime_install::check_node_engine(version, logger);
-    if !engine.satisfied {
-        return Err(engine
-            .message
-            .unwrap_or_else(|| format!("dsh {version} 要求的 Node 版本不满足")));
+    match runtime_install::check_node_engine(&runtime, logger) {
+        EngineGate::Unsatisfied { message, .. } => return Err(message),
+        // 「未校验」已由 check_node_engine 写入日志（明确写「未校验」，不称通过）
+        EngineGate::Unverified { .. } => {}
+        EngineGate::Satisfied { .. } => {}
     }
     if cancel.is_cancelled() {
         logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
@@ -206,16 +204,16 @@ fn run_install(
         logger.warn(&format!("停止 dsh 失败（继续安装）: {e}"));
     }
 
-    // 3. 安装本体
-    let result = match channel {
-        "npm" => {
+    // 3. 安装本体（原始通道标识用于安装定位：GitHub tag 必须原样作 --branch）
+    let result = match channel_enum {
+        Channel::Npm => {
             // 先卸载对侧 GitHub 通道（若有），再装 npm
             if let Err(e) = uninstall_github_channel(logger) {
                 logger.warn(&format!("清理 GitHub 通道失败（继续 npm 安装）: {e}"));
             }
             install_npm_version(logger, version, cancel)
         }
-        _ => {
+        Channel::Github => {
             // 先卸载对侧 npm 全局包（若有），再装 GitHub
             if let Err(e) = uninstall_npm_global(logger) {
                 logger.warn(&format!("卸载 npm 全局包失败（继续 GitHub 安装）: {e}"));
@@ -237,37 +235,79 @@ fn run_install(
         return Err("安装已中断（未完成）".to_string());
     }
 
-    // 4. profile 对齐：运行时换了版本，profile 里官方插件必须同版本，否则启动即崩
-    match runtime_install::align_profile_official_packages(version, logger, Some(cancel)) {
-        Ok(changed) if !changed.is_empty() => {
-            logger.info(&format!("已对齐 profile 官方插件：{}", changed.join(", ")));
-        }
-        Ok(_) => {}
+    // 4. profile 对齐：运行时换了版本，profile 里官方插件必须同版本，否则启动即崩。
+    //    对齐失败 = 半对齐状态必然启动失败，**必须阻断安装**（不得降级为警告继续）。
+    let changed = match runtime_install::align_profile_official_packages(
+        &runtime,
+        logger,
+        Some(cancel),
+    ) {
+        Ok(changed) => changed,
         Err(error) => {
             if cancel.is_cancelled() {
                 logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
                 return Err("安装已中断（未完成）".to_string());
             }
-            logger.warn(&format!(
-                "profile 官方插件对齐失败（继续收敛，可能启动失败；详见日志）: {error}"
-            ));
+            logger.error(&format!("profile 官方插件对齐失败，安装终止：{error}"));
+            return Err(error);
         }
+    };
+    if !changed.is_empty() {
+        logger.info(&format!("已对齐 profile 官方插件：{}", changed.join(", ")));
     }
+    // 收敛失败同样意味着依赖未装齐，不能报成功。
     if let Err(error) = runtime_install::converge_profile(logger, Some(cancel)) {
         if cancel.is_cancelled() {
             logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
             return Err("安装已中断（未完成）".to_string());
         }
-        logger.warn(&format!(
-            "profile 收敛未成功（继续安装流程；若启动后功能缺失请查看日志）: {error}"
-        ));
+        logger.error(&format!("profile 收敛失败，安装终止：{error}"));
+        return Err(error);
     }
-    // 校验失败必须上抛：这种状态下 dsh 一定起不来，报"安装成功"就是骗人
-    runtime_install::verify_alignment(logger)?;
+    // 三方校验（提交门）：声明 == 运行时 && 已装 == 声明；不一致不得报成功。
+    if let Err(error) = runtime_install::verify_alignment(&runtime, logger) {
+        if cancel.is_cancelled() {
+            logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
+            return Err("安装已中断（未完成）".to_string());
+        }
+        return Err(error);
+    }
 
     // 5. 安装成功 → 广播版本变更（前端刷新已安装版本/通道状态）
     crate::core::events::emit_version_changed(app);
-    Ok(format!("已安装 dsh {version}（{channel} 通道）"))
+    Ok(format!("已安装 dsh {runtime}（{channel} 通道）"))
+}
+
+/// 恢复动作「重新对齐官方插件」（IPC）：对齐 → 收敛 → 三方校验。
+///
+/// 只做只读判定与官方通道写入，整体幂等、可中断；成功后广播版本变更。
+#[tauri::command]
+pub async fn realign_profile(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let logger = Arc::clone(&state.logger);
+    let installs = Arc::clone(&state.installs);
+    let guard = installs.begin()?;
+    let cancel = guard.token();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        let result = runtime_install::realign_profile(&logger, Some(&cancel));
+        if result.is_ok() {
+            crate::core::events::emit_version_changed(&app);
+        }
+        result
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
+}
+
+/// 返回最近一次启动失败诊断（只读，不落盘；无缓存时返回 None）。
+#[tauri::command]
+pub fn get_boot_diagnosis(
+    state: State<'_, AppState>,
+) -> Option<crate::core::process::BootDiagnosis> {
+    state.process.last_boot_diagnosis()
 }
 
 /// 卸载 npm 全局 dsh 包（幂等：未安装时静默成功）

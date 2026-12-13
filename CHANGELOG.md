@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.9.24] - 2026-12-13
+
+### 变更（修复切换 dsh 3.0.0-rc.1 无法启动：版本口径归一化与三方校验）
+
+- **根因**：GitHub 通道把 release tag（`dsh-v0.3.0-rc.1`）当作版本号传入只认语义版本的环节——Node 闸门查询失败、`dsh plugin add @deepseek-ai/…@dsh-v0.3.0-rc.1` 报 `ERR_PNPM_NO_MATCHING_VERSION` 却被降级为警告、旧校验只比「manifest ↔ 已装」漏掉运行时维度，最终 profile 仍停在 `0.3.0-alpha.1`，启动报 2 个必需插件未激活、退出码 1。
+- **版本标识归一化**：新增 `SemanticVersion` / `ChannelVersionId` 强类型与唯一入口 `normalize_runtime_version`（GitHub 剥 `dsh-v`、npm 原样），闸门/对齐/校验/日志只使用语义版本；新增 `resolve_runtime_version` / `resolve_current_runtime_version` 读 GitHub 构建产物清单或 npm 全局包。
+- **失败即停**：Node 闸门改为三态 `EngineGate`（通过 / 不满足 / 未校验），不满足在停 dsh 之前终止；官方插件对齐与收敛失败直接让整次安装失败，不再「warn 后继续报成功」；`ERR_PNPM_NO_MATCHING_VERSION` 归为「目标版本无可用发布」。
+- **三方一致性校验**：`verify_alignment` 改为「manifest 声明 == 运行时 且 已装副本 == 声明」，逐包报告 `package: manifest / 已装 / 运行时`，作为安装提交门。
+- **启动失败诊断**：新增 `BootDiagnosis` 与纯函数 `diagnose_boot_failure`，归类「版本不一致 / 配置损坏 / 插件缺陷」；版本不一致只诊断、不隔离、不重启，任何时点退出都审查并缓存。
+- **恢复入口**：新增 IPC `realign_profile`（对齐→收敛→三方校验）与 `get_boot_diagnosis`（只读）；状态卡展示诊断与「重装当前运行时 / 重新对齐官方插件」；版本面板当前版本按钮改为可点击「重装/修复」。
+- **回归**：新增集成测试 `runtime_align_test`（12 项，含「双边一致但运行时不一致必失败」反向哨兵）；契约测试新增 `PackageMismatch` / `ConsistencyReport`。
+
 ## [0.9.23] - 2026-12-13
 
 ### 变更（工具链面板布局对齐与文案精简）

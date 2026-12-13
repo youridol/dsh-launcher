@@ -32,6 +32,11 @@
 
 - **安装通道（install channel）**：dsh 的来源，两个 —— **GitHub 源码通道**（clone + pnpm 构建，只接受 tags 引用，形如 `dsh-v0.1.2-alpha.1`）与 **npm 通道**（registry 上现有版本）。两条通道各自列版本，不做跨通道对齐；全局同时只有一个激活版本，切换 = 先卸载再装（ADR-0003）。
 - **版本目录（version dir）**：npm 通道装进 npm 全局 prefix，GitHub 通道构建在 `%LOCALAPPDATA%\dsh-launcher\github-dsh\deepseek-harness`。两者产物不同、各自独立，全局仅激活一个。
+- **通道版本标识（channel version id）**：定位安装源的原始串（GitHub release tag 形如 `dsh-v0.3.0-rc.1`，npm 为语义版本）。只用于安装定位，禁止进入比较、查询或对齐。
+- **语义版本（semantic version）**：`X.Y.Z[-pre]`，闸门、对齐、校验、日志共用的唯一版本口径；GitHub tag 先剥 `dsh-v` 再使用。
+- **运行时版本（runtime version）**：当前生效 dsh 的语义版本（GitHub 取构建产物清单 `version`，npm 取全局包版本）。
+- **三方一致（three-way consistency）**：`manifest 声明 == 运行时版本` 且 `已装副本 == 声明`；任一侧不一致即安装失败。
+- **启动失败诊断（BootDiagnosis）**：`versionMismatch`（版本不一致，只诊断不隔离）/ `configCorrupt`（配置损坏）/ `pluginDefect`（插件自身缺陷）/ `unknown`。
 
 ## 状态
 

@@ -1,18 +1,22 @@
-//! 运行时与 profile 的版本对齐（BUG：装不上 0.3.0-alpha.1）
+//! 运行时版本域：通道标识归一化、Node 闸门、profile 官方插件对齐与三方校验。
 //!
-//! 为什么需要这个模块：启动器只管"装 dsh 包"，但 dsh 真正跑起来用的是
-//! **profile（$DSH_HOME/profiles/web）里那一份插件依赖**。两者必须同版本：
-//! - dsh `0.3.0-alpha.1` 的 `engines.node` 是 `^24.22.3 || >=26.13.1`，本机 Node
-//!   不满足时 npm 只报 `EBADENGINE` 警告照样装完，然后启动即崩；
-//! - profile `package.json` 已 pin `0.3.0-alpha.1` 而 `node_modules` 还是
-//!   `0.2.3-alpha.4` 时，dsh 直接判插件不兼容、必需插件未激活、退出码 1。
+//! ## 为什么必须把「通道版本标识」与「语义版本」拆开
 //!
-//! 本模块只做三件事（全部走官方 CLI，不手改 profile 文件）：
-//! 1. `check_node_engine`：装之前算清 Node 够不够，不够就明确拦住；
-//! 2. `align_profile_official_packages`：把 profile 里官方 `@deepseek-ai/*` 依赖
-//!    对齐到目标版本（`dsh plugin add pkg@ver`）；
-//! 3. `converge_profile`：`dsh plugin install` 让 `node_modules` 与 manifest 一致。
-//! 最后 `verify_alignment` 核对结果，不一致就报错（不假装装好）。
+//! 2026-12-13 现场（切换 GitHub 通道 `dsh-v0.3.0-rc.1` 无法启动）：
+//! - `npm view @deepseek-ai/dsh@dsh-v0.3.0-rc.1 engines.node` 必然查不到，
+//!   闸门被跳过；
+//! - `dsh plugin add @deepseek-ai/dsh-web-app@dsh-v0.3.0-rc.1` 必然
+//!   `ERR_PNPM_NO_MATCHING_VERSION`；
+//! - 该错误又被降级为警告继续收敛，安装照常报成功；
+//! - 旧 `verify_alignment` 只比较「manifest 声明 ↔ 已装副本」，两者都还是
+//!   `0.3.0-alpha.1` 就判通过，漏掉「运行时版本」这一维 → dsh 启动时禁用插件、
+//!   2 个必需插件未激活、退出码 1。
+//!
+//! 因此本模块的硬约束：
+//! 1. 通道标识（`ChannelVersionId`）只用于安装定位；任何比较、查询、对齐、
+//!    校验只接受语义版本（`SemanticVersion`）。
+//! 2. 归一化只有 `normalize_runtime_version` 一份实现。
+//! 3. 闸门、对齐、校验失败即停，不降级为「继续装、报成功」。
 
 use crate::core::command;
 use crate::core::dshhome;
@@ -21,6 +25,7 @@ use crate::core::install_task::CancelToken;
 use crate::core::logging::{LogLevel, Logger};
 use crate::core::profile;
 use crate::core::stream::{self, LineCallback, StreamHooks};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,23 +33,213 @@ use std::time::Duration;
 /// 官方 npm 包名前缀（profile 里需要跟着运行时走的只有这一族）
 pub const OFFICIAL_PREFIX: &str = "@deepseek-ai/";
 
-/// 需要参与"版本对齐 + 校验"的核心包（其余官方包同样对齐，这两个用于事后核对）
+/// 需要参与「版本对齐 + 校验」的核心包（其余官方包同样对齐）
 pub const CORE_PACKAGES: [&str; 2] = ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"];
 
-/// Node 引擎检查结果
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EngineCheck {
-    /// 目标版本声明的 `engines.node` 范围（拿不到为 None）
-    pub required: Option<String>,
-    /// 本机 node --version（拿不到为 None）
-    pub current: Option<String>,
-    /// 是否满足（拿不到范围时视为满足，不阻断安装）
-    pub satisfied: bool,
-    /// 面向用户的中文说明（不满足或有异常时才有值）
-    pub message: Option<String>,
+/// 运行时通道（安装源）。core 层自持，commands 复用同一类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    Npm,
+    Github,
 }
 
-/// 读取目标版本声明的 `engines.node`（`npm view`，失败返回 None = 不阻断）
+impl Channel {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "npm" => Ok(Channel::Npm),
+            "github" => Ok(Channel::Github),
+            other => Err(format!("未知通道: {other}")),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Channel::Npm => "npm",
+            Channel::Github => "github",
+        }
+    }
+}
+
+/// 通道原始版本标识（GitHub release tag / npm 版本串）。
+///
+/// 只允许用于安装定位（`git clone --branch <tag>`、`npm i <ver>`），
+/// 禁止进入闸门、对齐、校验等需要比较版本的环节。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelVersionId {
+    pub raw: String,
+}
+
+impl ChannelVersionId {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self { raw: raw.into() }
+    }
+}
+
+/// 严格语义版本（`X.Y.Z` 或 `X.Y.Z-<pre>`，可带 `+build` 元信息）。
+///
+/// 构造期校验，非法即 `Err`，杜绝裸串流入比较逻辑。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticVersion {
+    raw: String,
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Option<String>,
+}
+
+impl SemanticVersion {
+    /// 解析语义版本。空串 → 「版本号为空」；形态非法 → 带原始串的原因。
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err("版本号为空".to_string());
+        }
+        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+        let (core, pre) = match without_build.split_once('-') {
+            Some((core, pre)) if !pre.is_empty() => (core, Some(pre.to_string())),
+            Some(_) => return Err(format!("无法从 {trimmed} 解析运行时版本")),
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let (Some(major), Some(minor), Some(patch)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!("无法从 {trimmed} 解析运行时版本"));
+        };
+        if parts.next().is_some() {
+            return Err(format!("无法从 {trimmed} 解析运行时版本"));
+        }
+        let major = parse_num(major).ok_or_else(|| format!("无法从 {trimmed} 解析运行时版本"))?;
+        let minor = parse_num(minor).ok_or_else(|| format!("无法从 {trimmed} 解析运行时版本"))?;
+        let patch = parse_num(patch).ok_or_else(|| format!("无法从 {trimmed} 解析运行时版本"))?;
+        Ok(Self {
+            raw: trimmed.to_string(),
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+
+    /// 用于查询、对齐、比对与日志的规范串。
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+}
+
+impl std::fmt::Display for SemanticVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+fn parse_num(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+/// 唯一归一化入口：通道标识 → 语义版本。
+///
+/// GitHub 剥离 `dsh-v` 前缀；npm 原样。空 / 无法解析即失败（禁止以原文继续）。
+pub fn normalize_runtime_version(
+    channel: Channel,
+    id: &ChannelVersionId,
+) -> Result<SemanticVersion, String> {
+    let raw = id.raw.trim();
+    if raw.is_empty() {
+        return Err("版本号为空".to_string());
+    }
+    let candidate = match channel {
+        Channel::Github => raw.strip_prefix("dsh-v").unwrap_or(raw),
+        // npm 通道原样使用，绝不剥数字前缀（避免把 `0.x` 误当 tag 处理）
+        Channel::Npm => raw,
+    };
+    SemanticVersion::parse(candidate)
+        .map_err(|_| format!("无法从 {raw} 解析运行时版本"))
+}
+
+/// 读取指定通道当前生效的运行时语义版本。
+pub fn resolve_runtime_version(channel: Channel) -> Result<SemanticVersion, String> {
+    match channel {
+        Channel::Github => read_github_runtime_version(),
+        Channel::Npm => read_npm_runtime_version(),
+    }
+}
+
+/// 读取「当前生效」的运行时版本：GitHub 已装则取构建产物清单，否则取 npm 全局包。
+pub fn resolve_current_runtime_version() -> Result<SemanticVersion, String> {
+    if crate::core::github::github_installed() {
+        read_github_runtime_version()
+    } else {
+        read_npm_runtime_version()
+    }
+}
+
+/// GitHub 通道运行时版本：构建产物清单 `github_clone_dir()/package.json` 的 `version`。
+fn read_github_runtime_version() -> Result<SemanticVersion, String> {
+    let path = crate::core::github::github_clone_dir().join("package.json");
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("无法确定运行时版本（读取 {} 失败: {e}）", path.display()))?;
+    let json: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| format!("无法确定运行时版本（解析 {} 失败: {e}）", path.display()))?;
+    let version = json
+        .get("version")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "无法确定运行时版本（构建产物清单缺少 version）".to_string())?;
+    SemanticVersion::parse(version)
+}
+
+/// npm 通道运行时版本：解析安全的 dsh shim 并执行 `--version`。
+///
+/// 与 `commands::version::get_installed_version` 使用同一 `resolve_dsh` 短路策略：
+/// 损坏 shim（会触发 pnpm 递归）不得被直接执行。
+fn read_npm_runtime_version() -> Result<SemanticVersion, String> {
+    let resolved = crate::core::github::resolve_dsh();
+    let Some(shim_path) = resolved.shim_path else {
+        return Err("无法确定运行时版本（未找到可用的 dsh 命令）".to_string());
+    };
+    let mut c = command::hidden_cmd(&shim_path);
+    c.arg("--version");
+    let out = command::run_with_timeout(c, Duration::from_secs(60))
+        .map_err(|e| format!("无法确定运行时版本（dsh --version 执行失败: {e}）"))?;
+    if !out.status.success() {
+        return Err("无法确定运行时版本（dsh --version 返回非零）".to_string());
+    }
+    let version = crate::core::text::decode(&out.stdout);
+    let version = version.trim();
+    if version.is_empty() {
+        return Err("无法确定运行时版本（dsh --version 输出为空）".to_string());
+    }
+    SemanticVersion::parse(version)
+}
+
+/// Node 引擎闸门结论（三态）。
+///
+/// 「查不到」不是「通过」：必须显式建模为 `Unverified` 并留痕，
+/// 禁止在日志里把未校验说成「检查通过」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineGate {
+    /// 已取到范围且本机满足
+    Satisfied { required: String, current: String },
+    /// 已取到范围且本机不满足：安装必须在停止 dsh 之前终止
+    Unsatisfied {
+        required: String,
+        current: String,
+        message: String,
+    },
+    /// 元数据或本机 Node 版本不可得：明确标注未校验后继续
+    Unverified { reason: String },
+}
+
+impl EngineGate {
+    pub fn is_satisfied(&self) -> bool {
+        matches!(self, EngineGate::Satisfied { .. })
+    }
+}
+
+/// 读取目标版本声明的 `engines.node`（`npm view`，失败返回 None = 无法校验）
 pub fn required_node_range(version: &str) -> Option<String> {
     let mut c = command::hidden_cmd("npm");
     c.args([
@@ -73,12 +268,7 @@ pub fn required_node_range(version: &str) -> Option<String> {
     }
 }
 
-/// 本机 Node 版本——**必须是启动器真正会用的那一个**。
-///
-/// 修 BUG（升级 Node 不生效）：旧实现直接跑 PATH 上的 `node`。本机 PATH 首位是
-/// 用户手工装的 `D:\Program Files\nodejs`（24.12.0），于是即使用户按提示装了内置
-/// 24.22.3，闸门仍读到 24.12.0 → 永远拦住「装 dsh」。现在统一走
-/// `toolchain::effective_node_version()`（内置副本优先），与 dsh 子进程解析一致。
+/// 本机 Node 版本——**必须是启动器真正会用的那一个**（内置副本优先）。
 pub fn node_version_now() -> Option<String> {
     crate::core::toolchain::effective_node_version()
 }
@@ -86,11 +276,7 @@ pub fn node_version_now() -> Option<String> {
 /// 解析 `vX.Y.Z[-pre][+build]` 的数字三元组（预发布/构建元信息忽略）
 fn parse_triple(value: &str) -> Option<(u64, u64, u64)> {
     let core = value.trim().trim_start_matches(['v', 'V']);
-    let core = core
-        .split(['-', '+'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let core = core.split(['-', '+']).next().unwrap_or("").trim();
     if core.is_empty() {
         return None;
     }
@@ -165,50 +351,39 @@ pub fn node_satisfies(range: &str, current: &str) -> bool {
 }
 
 /// 安装前的 Node 闸门：算出够不够、给出可直接照着做的中文说明。
-pub fn check_node_engine(version: &str, logger: &Arc<Logger>) -> EngineCheck {
-    let required = required_node_range(version);
+pub fn check_node_engine(ver: &SemanticVersion, logger: &Arc<Logger>) -> EngineGate {
+    let required = required_node_range(ver.as_str());
     let current = node_version_now();
-    let Some(range) = required.clone() else {
-        logger.warn(&format!(
-            "无法读取 dsh {version} 的 engines.node（网络/registry 问题），跳过 Node 版本检查"
-        ));
-        return EngineCheck {
-            required: None,
-            current,
-            satisfied: true,
-            message: None,
-        };
+    let Some(range) = required else {
+        let reason = format!(
+            "无法读取 dsh {ver} 的 engines.node（网络/registry 问题），Node 版本未校验"
+        );
+        logger.warn(&reason);
+        return EngineGate::Unverified { reason };
     };
-    let Some(current_version) = current.clone() else {
-        logger.warn("无法读取本机 node --version，跳过 Node 版本检查");
-        return EngineCheck {
-            required: Some(range),
-            current: None,
-            satisfied: true,
-            message: None,
-        };
+    let Some(current_version) = current else {
+        let reason = "无法读取本机 node --version，Node 版本未校验".to_string();
+        logger.warn(&reason);
+        return EngineGate::Unverified { reason };
     };
     if node_satisfies(&range, &current_version) {
         logger.info(&format!(
-            "Node 版本检查通过：本机 {current_version}，dsh {version} 要求 {range}"
+            "Node 版本检查通过：本机 {current_version}，dsh {ver} 要求 {range}"
         ));
-        return EngineCheck {
-            required: Some(range),
-            current: Some(current_version),
-            satisfied: true,
-            message: None,
+        return EngineGate::Satisfied {
+            required: range,
+            current: current_version,
         };
     }
     let message = format!(
-        "dsh {version} 要求 Node {range}，本机是 {current_version}，装了也启动不了。\n\
+        "dsh {ver} 要求 Node {range}，本机是 {current_version}，装了也启动不了。\n\
          先改 Node：设置 → 工具链 → Node 版本填 24.22.3（或 26.13.1 以上）→ 安装 Node，再回来装 dsh。"
     );
     logger.error(&message);
-    EngineCheck {
-        required: Some(range),
-        current: Some(current_version),
-        satisfied: false,
-        message: Some(message),
+    EngineGate::Unsatisfied {
+        required: range,
+        current: current_version,
+        message,
     }
 }
 
@@ -245,35 +420,35 @@ fn is_exact_version(spec: &str) -> bool {
     parse_triple(spec).is_some()
 }
 
-/// 把 profile 的官方依赖对齐到 `runtime_version`，返回实际改动的包名。
+/// 把 profile 的官方依赖对齐到 `runtime`，返回实际改动的包名。
 ///
 /// 走官方通道 `dsh plugin --profile <p> add pkg@ver …`（pnpm 批量），不改 profile
-/// 文件格式、不动 `link:` 依赖。
+/// 文件格式、不动 `link:` 依赖。失败必须由调用方上抛（不得降级为警告）。
 pub fn align_profile_official_packages(
-    runtime_version: &str,
+    runtime: &SemanticVersion,
     logger: &Arc<Logger>,
     cancel: Option<&CancelToken>,
 ) -> Result<Vec<String>, String> {
     let profile_name = dshhome::MANAGED_PROFILE;
     let dir = profile::profile_dir(profile_name).map_err(|e| e.message)?;
     let manifest = profile::read_manifest(&dir).map_err(|e| e.message)?;
-    let targets = official_packages_to_align(&manifest.dependencies, runtime_version);
+    let targets = official_packages_to_align(&manifest.dependencies, runtime.as_str());
     if targets.is_empty() {
         logger.info(&format!(
-            "profile {profile_name} 的官方插件已是 {runtime_version}，无需对齐"
+            "profile {profile_name} 的官方插件已是 {runtime}，无需对齐"
         ));
         return Ok(Vec::new());
     }
     let names: Vec<String> = targets.iter().map(|(name, _)| name.clone()).collect();
     logger.info(&format!(
-        "profile {profile_name} 官方插件版本与运行时不一致，对齐到 {runtime_version}：{}",
+        "profile {profile_name} 官方插件版本与运行时不一致，对齐到 {runtime}：{}",
         names.join(", ")
     ));
     logger.progress(
         "install",
         InstallPhase::Install,
         90,
-        format!("对齐 profile 官方插件到 {runtime_version}…"),
+        format!("对齐 profile 官方插件到 {runtime}…"),
     );
     let mut args = vec!["add".to_string()];
     args.extend(
@@ -337,50 +512,128 @@ fn run_dsh_plugin(
         Some(callback),
         hooks,
     )
-    .map_err(|e| format!("dsh plugin {} 失败: {e}", pnpm_args.join(" ")))
+    .map_err(|e| {
+        let joined = pnpm_args.join(" ");
+        if e.contains("ERR_PNPM_NO_MATCHING_VERSION")
+            || e.contains("No matching version")
+            || e.contains("ETARGET")
+        {
+            format!(
+                "官方插件 {joined} 在目标版本无可用发布（版本口径可能错误）：{e}"
+            )
+        } else {
+            format!("dsh plugin {joined} 失败: {e}")
+        }
+    })
 }
 
-/// 安装后核对：profile 内官方核心包的**已装版本**必须等于 manifest 声明版本。
+/// 单包三方版本对照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageMismatch {
+    pub package: String,
+    /// manifest 声明版本
+    pub declared: String,
+    /// 已装副本版本（缺失为 None）
+    pub installed: Option<String>,
+    /// 当前运行时版本
+    pub runtime: String,
+}
+
+/// 安装后一致性结论。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsistencyReport {
+    pub consistent: bool,
+    pub mismatches: Vec<PackageMismatch>,
+}
+
+/// 安装后三方校验（提交门）：
+/// 1. `manifest 声明 == 运行时版本`；
+/// 2. `已装副本 == manifest 声明`。
 ///
-/// 只核对 `CORE_PACKAGES` 中「manifest 有声明且已装」的包；缺包不算错
-/// （官方 boot 会按 manifest 补齐），版本不一致才算错——那正是启动崩溃的形态。
-pub fn verify_alignment(logger: &Arc<Logger>) -> Result<(), String> {
+/// 运行时版本不可确定时直接失败；任何不一致都逐包报
+/// `package: manifest <a> / 已装 <b> / 运行时 <c>`。
+pub fn verify_alignment(
+    runtime: &SemanticVersion,
+    logger: &Arc<Logger>,
+) -> Result<ConsistencyReport, String> {
     let profile_name = dshhome::MANAGED_PROFILE;
     let dir = profile::profile_dir(profile_name).map_err(|e| e.message)?;
     let manifest = profile::read_manifest(&dir).map_err(|e| e.message)?;
-    let mut mismatches: Vec<String> = Vec::new();
-    for package in CORE_PACKAGES {
-        let Some(declared) = manifest.dependencies.get(package) else {
-            continue;
-        };
-        if !is_exact_version(declared) {
+    let mut mismatches: Vec<PackageMismatch> = Vec::new();
+    for (package, declared) in &manifest.dependencies {
+        if !package.starts_with(OFFICIAL_PREFIX) || !is_exact_version(declared) {
             continue;
         }
-        let Some(installed) = profile::package_version(package, &dir) else {
+        let installed = profile::package_version(package, &dir);
+        let declared_ok = declared.trim() == runtime.as_str();
+        let installed_ok = installed
+            .as_deref()
+            .map(|v| v.trim() == declared.trim())
+            .unwrap_or(false);
+        if declared_ok && installed_ok {
             continue;
-        };
-        if installed.trim() != declared.trim() {
-            mismatches.push(format!("{package}: manifest {declared} / 已装 {installed}"));
         }
+        mismatches.push(PackageMismatch {
+            package: package.clone(),
+            declared: declared.clone(),
+            installed,
+            runtime: runtime.to_string(),
+        });
     }
     if mismatches.is_empty() {
-        logger.info("profile 官方插件版本与 manifest 一致");
-        return Ok(());
+        logger.info(&format!(
+            "三方校验通过：profile 官方插件声明与运行时 {runtime} 一致，已装副本一致"
+        ));
+        return Ok(ConsistencyReport {
+            consistent: true,
+            mismatches,
+        });
     }
+    let lines: Vec<String> = mismatches
+        .iter()
+        .map(|item| {
+            format!(
+                "{}: manifest {} / 已装 {} / 运行时 {}",
+                item.package,
+                item.declared,
+                item.installed.as_deref().unwrap_or("（未安装）"),
+                item.runtime
+            )
+        })
+        .collect();
     let message = format!(
-        "profile 插件版本与 manifest 不一致，dsh 启动会失败：\n  {}\n\
-         处理：插件面板点一次安装，或执行 dsh plugin --profile {} install 后重试。",
-        mismatches.join("\n  "),
-        dshhome::MANAGED_PROFILE
+        "profile 官方插件与运行时版本不一致，dsh 启动会失败：\n  {}\n\
+         处理：版本面板点「重装/修复」，或执行「重新对齐官方插件」后重试。",
+        lines.join("\n  ")
     );
     logger.error(&message);
     Err(message)
 }
 
+/// 恢复动作「重新对齐官方插件」：对齐 → 收敛 → 三方校验（幂等，可中断）。
+///
+/// 只用于启动失败诊断；不重新安装运行时本体。失败不得降级。
+pub fn realign_profile(
+    logger: &Arc<Logger>,
+    cancel: Option<&CancelToken>,
+) -> Result<String, String> {
+    let runtime = resolve_current_runtime_version()?;
+    let changed = align_profile_official_packages(&runtime, logger, cancel)?;
+    converge_profile(logger, cancel)?;
+    verify_alignment(&runtime, logger)?;
+    Ok(format!(
+        "已重新对齐 profile 官方插件到 {runtime}（改动 {} 个包）",
+        changed.len()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        is_exact_version, node_satisfies, official_packages_to_align, parse_triple,
+        is_exact_version, node_satisfies, normalize_runtime_version,
+        official_packages_to_align, parse_triple, Channel, ChannelVersionId, SemanticVersion,
     };
     use std::collections::BTreeMap;
 
@@ -389,14 +642,10 @@ mod tests {
 
     #[test]
     fn test_node_satisfies_real_dsh_range() {
-        // 实测本机 v24.12.0 → 不满足（这正是 0.3.0-alpha.1 起不来的原因）
         assert!(!node_satisfies(RANGE_0_3, "v24.12.0"));
-        // 下界命中
         assert!(node_satisfies(RANGE_0_3, "v24.22.3"));
         assert!(node_satisfies(RANGE_0_3, "v24.30.0"));
-        // 24.23 不满足 ^24.22.3 之外的大版本分支，但 >=26.13.1 也不满足
         assert!(!node_satisfies(RANGE_0_3, "v25.0.0"));
-        // 第二分支命中
         assert!(node_satisfies(RANGE_0_3, "v26.13.1"));
         assert!(node_satisfies(RANGE_0_3, "v27.0.0"));
     }
@@ -415,7 +664,6 @@ mod tests {
 
     #[test]
     fn test_node_satisfies_unknown_range_is_conservative() {
-        // 认不出的写法不能把用户挡在门外（宁可让 npm 的 EBADENGINE 提醒）
         assert!(node_satisfies("lts", "v24.12.0"));
         assert!(node_satisfies(">=abc", "v24.12.0"));
         assert!(node_satisfies("^24.22.3 || lts", "v24.12.0"));
@@ -455,7 +703,6 @@ mod tests {
             vec![("@deepseek-ai/dsh-base".to_string(), "0.3.0-alpha.1".to_string())],
             "只对齐官方包 + 精确版本 + 版本不一致的"
         );
-        // 已一致 → 不需要动
         let mut aligned = BTreeMap::new();
         aligned.insert("@deepseek-ai/dsh-base".to_string(), "0.3.0-alpha.1".to_string());
         aligned.insert("dsh-context".to_string(), "0.93.0".to_string());
@@ -463,5 +710,55 @@ mod tests {
             official_packages_to_align(&aligned, "0.3.0-alpha.1").is_empty(),
             "全部一致时不应产生对齐动作"
         );
+    }
+
+    // ---- 5.1 版本标识归一化 ----
+
+    #[test]
+    fn test_normalize_github_strips_dsh_v_prefix() {
+        let ver = normalize_runtime_version(
+            Channel::Github,
+            &ChannelVersionId::new("dsh-v0.3.0-rc.1"),
+        )
+        .expect("合法 tag 必须归一化成功");
+        assert_eq!(ver.as_str(), "0.3.0-rc.1");
+        assert_eq!(ver.major, 0);
+        assert_eq!(ver.minor, 3);
+        assert_eq!(ver.patch, 0);
+        assert_eq!(ver.pre.as_deref(), Some("rc.1"));
+        // 反向哨兵：结果永不含 dsh- 前缀
+        assert!(!ver.as_str().contains("dsh-"));
+    }
+
+    #[test]
+    fn test_normalize_npm_keeps_semver_as_is() {
+        let ver = normalize_runtime_version(
+            Channel::Npm,
+            &ChannelVersionId::new("0.3.0-rc.1"),
+        )
+        .expect("npm 语义版本原样通过");
+        assert_eq!(ver.as_str(), "0.3.0-rc.1");
+        // 反向哨兵：npm 分支不得误剥数字前缀
+        assert!(ver.as_str().starts_with('0'));
+    }
+
+    #[test]
+    fn test_normalize_empty_and_unparseable_fails() {
+        let empty = normalize_runtime_version(Channel::Npm, &ChannelVersionId::new("   "));
+        assert_eq!(empty.unwrap_err(), "版本号为空");
+
+        let main = normalize_runtime_version(Channel::Github, &ChannelVersionId::new("dsh-main"));
+        let error = main.unwrap_err();
+        assert!(error.contains("dsh-main"), "错误信息必须含原始标识: {error}");
+    }
+
+    #[test]
+    fn test_semantic_version_rejects_malformed() {
+        assert!(SemanticVersion::parse("0.3.0-rc.1").is_ok());
+        assert!(SemanticVersion::parse("1.2.3").is_ok());
+        assert!(SemanticVersion::parse("1.2").is_err());
+        assert!(SemanticVersion::parse("1.2.3.4").is_err());
+        assert!(SemanticVersion::parse("v1.2.3").is_err());
+        assert!(SemanticVersion::parse("0.3.0-").is_err());
     }
 }
