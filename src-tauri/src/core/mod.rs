@@ -22,6 +22,7 @@ pub mod port;
 pub mod process;
 pub mod profile;
 pub mod runtime_install;
+pub mod semver;
 pub mod skill;
 pub mod stream;
 pub mod text;

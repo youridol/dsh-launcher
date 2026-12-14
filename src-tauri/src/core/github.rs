@@ -402,95 +402,10 @@ fn parse_tags_from_ls_remote(text: &str) -> Vec<String> {
 }
 
 /// 预发布标识符：数字段或字符串段（semver 规则：数字 < 字母）
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PreId {
-    Num(u64),
-    Str(String),
-}
-
-/// 将 tag 解析为 (核心数字段, 预发布标识符)。
-/// 支持 `dsh-v0.1.2-alpha.1` / `v1.2.3` / `1.2.3-beta+build` 等形态；
-/// 无法解析数字的输入按 0 处理（不 panic）。
-fn parse_semver_parts(v: &str) -> (Vec<u64>, Vec<PreId>) {
-    let core = v
-        .strip_prefix("dsh-")
-        .or_else(|| v.strip_prefix("Dsh-"))
-        .or_else(|| v.strip_prefix('v'))
-        .or_else(|| v.strip_prefix('V'))
-        .unwrap_or(v);
-    let (main, pre) = match core.find(['-', '+']) {
-        Some(i) => (&core[..i], Some(&core[i + 1..])),
-        None => (core, None),
-    };
-    let nums: Vec<u64> = main
-        .split('.')
-        .filter_map(|seg| seg.parse::<u64>().ok())
-        .collect();
-    let pre_ids: Vec<PreId> = pre
-        .map(|p| {
-            p.split('.')
-                .map(|seg| match seg.parse::<u64>() {
-                    Ok(n) => PreId::Num(n),
-                    Err(_) => PreId::Str(seg.to_ascii_lowercase()),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    (nums, pre_ids)
-}
-
-/// semver 降序比较（返回 a 是否应排在 b 之前，即 a 更新则 Less… 见 sort_by 语义）。
-/// sort_by 的比较器：返回 Ordering 表示 a 相对 b 的顺序，降序 = 更新版本排前。
-///
-/// G7（审计 TC-02）：公开给 `commands/version.rs` 用，使**排序只在一端发生**——
-/// 此前前端 `lib/version.ts` 另实现了一份等价的 semver 比较（含相同的
-/// `rc.9 < rc.10` 修复注释），两端规则有漂移风险。现在 npm/GitHub 两个通道
-/// 都在 Rust 侧排好序，前端只负责展示。
 pub fn cmp_semver_desc(a: &str, b: &str) -> std::cmp::Ordering {
-    cmp_semver_asc(b, a)
-}
-
-/// semver 升序比较
-fn cmp_semver_asc(a: &str, b: &str) -> std::cmp::Ordering {
-    let (nums_a, pre_a) = parse_semver_parts(a);
-    let (nums_b, pre_b) = parse_semver_parts(b);
-    for i in 0..nums_a.len().max(nums_b.len()) {
-        let na = nums_a.get(i).copied().unwrap_or(0);
-        let nb = nums_b.get(i).copied().unwrap_or(0);
-        match na.cmp(&nb) {
-            std::cmp::Ordering::Equal => continue,
-            other => return other,
-        }
-    }
-    // 核心相同：比较预发布。无预发布（正式版）> 有预发布
-    match (pre_a.is_empty(), pre_b.is_empty()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Greater,
-        (false, true) => std::cmp::Ordering::Less,
-        (false, false) => cmp_pre_ids(&pre_a, &pre_b),
-    }
-}
-
-/// 预发布标识符列表比较（semver：数字标识符 < 字母标识符；逐段比较；
-/// 前缀相同而一个更长时，更长者更大）
-fn cmp_pre_ids(a: &[PreId], b: &[PreId]) -> std::cmp::Ordering {
-    for i in 0..a.len().max(b.len()) {
-        let (Some(x), Some(y)) = (a.get(i), b.get(i)) else {
-            // 前缀相同：更长的列表更大（如 alpha < alpha.1）
-            return a.len().cmp(&b.len());
-        };
-        let ord = match (x, y) {
-            (PreId::Num(nx), PreId::Num(ny)) => nx.cmp(ny),
-            (PreId::Num(_), PreId::Str(_)) => std::cmp::Ordering::Less, // 数字 < 字母
-            (PreId::Str(_), PreId::Num(_)) => std::cmp::Ordering::Greater,
-            (PreId::Str(sx), PreId::Str(sy)) => sx.cmp(sy),
-        };
-        match ord {
-            std::cmp::Ordering::Equal => continue,
-            other => return other,
-        }
-    }
-    a.len().cmp(&b.len())
+    // 唯一实现已收敛到 core::semver（解析 / 多层前缀剥离 / 预发布数值比较）。
+    // 这里保留公共路径与降序语义，调用点（npm 版本列表、GitHub tag 列表）零改动。
+    crate::core::semver::cmp_desc_lenient(a, b)
 }
 
 /// 安装指定版本：clone 源码 + pnpm install + build
@@ -1100,6 +1015,37 @@ f\trefs/tags/dsh-v0.1.1-rc.2
         assert!(cmp_semver_desc("0.2.0", "0.2.0-rc.1").is_lt());
         // 数字段 < 字母段
         assert!(cmp_semver_desc("0.1.1-rc.2", "0.1.1-alpha.1").is_lt());
+    }
+
+    #[test]
+    fn test_cmp_semver_desc_double_prefix_keeps_major() {
+        use super::cmp_semver_desc;
+        // 反向哨兵：旧宽容解析只剥一层，`dsh-v1.0.0` 会因残留 `v` 丢失 major，
+        // 反而排在 `dsh-v0.9.0` 之后。收敛到 semver 后必须恢复正确降序。
+        assert!(
+            cmp_semver_desc("dsh-v1.0.0", "dsh-v0.9.0").is_lt(),
+            "dsh-v1.0.0 必须排在 dsh-v0.9.0 之前"
+        );
+        let mut tags = vec!["dsh-v0.9.0", "dsh-v1.0.0", "dsh-v0.3.0-rc.2"];
+        tags.sort_by(|a, b| cmp_semver_desc(a, b));
+        assert_eq!(tags, vec!["dsh-v1.0.0", "dsh-v0.9.0", "dsh-v0.3.0-rc.2"]);
+    }
+
+    #[test]
+    fn test_cmp_semver_desc_build_metadata_and_non_versions() {
+        use super::cmp_semver_desc;
+        use std::cmp::Ordering;
+        // build 元信息不参与比较
+        assert_eq!(cmp_semver_desc("1.2.3+build", "1.2.3"), Ordering::Equal);
+        // 非版本串（tag 形态不稳定时）不得 panic，且可解析版本排在前面
+        let mut mixed = vec!["latest", "0.3.0-rc.2", "nightly", "0.3.0-rc.10"];
+        mixed.sort_by(|a, b| cmp_semver_desc(a, b));
+        assert_eq!(mixed[0], "0.3.0-rc.10");
+        assert_eq!(mixed[1], "0.3.0-rc.2");
+        assert!(
+            mixed[2..].iter().all(|v| *v == "latest" || *v == "nightly"),
+            "非版本串必须整体排在可解析版本之后: {mixed:?}"
+        );
     }
 
     #[test]

@@ -76,73 +76,17 @@ impl ChannelVersionId {
     }
 }
 
-/// 严格语义版本（`X.Y.Z` 或 `X.Y.Z-<pre>`，可带 `+build` 元信息）。
+/// 严格语义版本：唯一实现已收敛到 `core::semver`（本路径为兼容重导出）。
 ///
-/// 构造期校验，非法即 `Err`，杜绝裸串流入比较逻辑。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SemanticVersion {
-    raw: String,
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
-    pub pre: Option<String>,
-}
-
-impl SemanticVersion {
-    /// 解析语义版本。空串 → 「版本号为空」；形态非法 → 带原始串的原因。
-    pub fn parse(value: &str) -> Result<Self, String> {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            return Err("版本号为空".to_string());
-        }
-        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
-        let (core, pre) = match without_build.split_once('-') {
-            Some((core, pre)) if !pre.is_empty() => (core, Some(pre.to_string())),
-            Some(_) => return Err(format!("无法从 {trimmed} 解析运行时版本")),
-            None => (without_build, None),
-        };
-        let mut parts = core.split('.');
-        let (Some(major), Some(minor), Some(patch)) = (parts.next(), parts.next(), parts.next())
-        else {
-            return Err(format!("无法从 {trimmed} 解析运行时版本"));
-        };
-        if parts.next().is_some() {
-            return Err(format!("无法从 {trimmed} 解析运行时版本"));
-        }
-        let major = parse_num(major).ok_or_else(|| format!("无法从 {trimmed} 解析运行时版本"))?;
-        let minor = parse_num(minor).ok_or_else(|| format!("无法从 {trimmed} 解析运行时版本"))?;
-        let patch = parse_num(patch).ok_or_else(|| format!("无法从 {trimmed} 解析运行时版本"))?;
-        Ok(Self {
-            raw: trimmed.to_string(),
-            major,
-            minor,
-            patch,
-            pre,
-        })
-    }
-
-    /// 用于查询、对齐、比对与日志的规范串。
-    pub fn as_str(&self) -> &str {
-        &self.raw
-    }
-}
-
-impl std::fmt::Display for SemanticVersion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.raw)
-    }
-}
-
-fn parse_num(part: &str) -> Option<u64> {
-    if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    part.parse().ok()
-}
+/// 保留 `runtime_install::SemanticVersion` 路径，使 `process.rs`、
+/// `commands/version.rs` 与集成测试的既有 import 零改动。
+pub use crate::core::semver::SemanticVersion;
 
 /// 唯一归一化入口：通道标识 → 语义版本。
 ///
-/// GitHub 剥离 `dsh-v` 前缀；npm 原样。空 / 无法解析即失败（禁止以原文继续）。
+/// GitHub 剥离 `dsh-` / `dsh-v` 等通道前缀（与列表排序共用
+/// `semver::strip_channel_prefix`，避免两套剥离逻辑漂移）；npm 原样。
+/// 空 / 无法解析即失败（禁止以原文继续）。
 pub fn normalize_runtime_version(
     channel: Channel,
     id: &ChannelVersionId,
@@ -152,7 +96,8 @@ pub fn normalize_runtime_version(
         return Err("版本号为空".to_string());
     }
     let candidate = match channel {
-        Channel::Github => raw.strip_prefix("dsh-v").unwrap_or(raw),
+        // 多层前缀（`dsh-v1.0.0` 也剥成 `1.0.0`，否则 major 会丢失）
+        Channel::Github => crate::core::semver::strip_channel_prefix(raw),
         // npm 通道原样使用，绝不剥数字前缀（避免把 `0.x` 误当 tag 处理）
         Channel::Npm => raw,
     };
@@ -420,6 +365,249 @@ fn is_exact_version(spec: &str) -> bool {
     parse_triple(spec).is_some()
 }
 
+/// 单个目标包的可安装结论（失败取证与成功留痕共用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Availability {
+    /// registry 明确返回该版本
+    Available,
+    /// registry 明确报告版本不存在
+    Missing,
+    /// 查询失败（超时/网络/镜像），责任类别是「无法确认」
+    Unqueryable,
+}
+
+impl Availability {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Availability::Available => "存在",
+            Availability::Missing => "不存在",
+            Availability::Unqueryable => "无法确认",
+        }
+    }
+}
+
+/// 单包可安装性取证（失败时给出包名 + 版本 + registry 结论）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageAvailability {
+    pub package: String,
+    pub version: String,
+    pub availability: Availability,
+    pub detail: String,
+}
+
+/// 可安装性前置校验结论（全部通过才允许进入「停 dsh」）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallabilityReport {
+    pub all_available: bool,
+    pub checked: Vec<PackageAvailability>,
+}
+
+/// 可安装性校验的目标集合：`CORE_PACKAGES` ∪ manifest 中的官方精确依赖。
+///
+/// npm 通道必须同时校验运行时本体 `@deepseek-ai/dsh`（它由 npm 提供）；
+/// GitHub 通道本体来自源码 tag，tag 存在性由 `list_releases` 决定，这里不把
+/// 本体当硬前提，避免合法的源码安装被 npm 存在性误拦（design 2.2.2 A）。
+pub fn collect_installable_targets(
+    channel: Channel,
+    manifest_deps: &BTreeMap<String, String>,
+    runtime: &SemanticVersion,
+) -> Vec<(String, String)> {
+    let version = runtime.as_str().to_string();
+    let mut names: std::collections::BTreeSet<String> = CORE_PACKAGES
+        .iter()
+        .map(|package| (*package).to_string())
+        .collect();
+    for (name, spec) in manifest_deps {
+        if name.starts_with(OFFICIAL_PREFIX) && is_exact_version(spec) {
+            names.insert(name.clone());
+        }
+    }
+    if channel == Channel::Npm {
+        names.insert("@deepseek-ai/dsh".to_string());
+    }
+    names
+        .into_iter()
+        .map(|name| (name, version.clone()))
+        .collect()
+}
+
+/// `npm view <pkg>@<ver> version --json` 的结果 → 可安装结论。
+///
+/// `Missing` 与 `Unqueryable` 必须分开：前者是「版本不存在」，后者是
+/// 「网络/镜像问题无法确认」——把后者当「不存在」会误导用户。
+pub fn classify_view_availability(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+    timed_out: bool,
+) -> Availability {
+    if timed_out {
+        return Availability::Unqueryable;
+    }
+    if success {
+        let text = stdout.trim();
+        if text.is_empty() || text == "null" {
+            Availability::Missing
+        } else {
+            Availability::Available
+        }
+    } else {
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("e404")
+            || lower.contains("etarget")
+            || lower.contains("no matching version")
+            || lower.contains("404")
+        {
+            Availability::Missing
+        } else {
+            Availability::Unqueryable
+        }
+    }
+}
+
+/// 首条非空行（错误取证只保留一行，避免把整段 stderr 塞进错误串）。
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty())
+        .unwrap_or("（无输出）")
+        .to_string()
+}
+
+/// 停 dsh 前的可安装性校验：目标版本在 registry 不存在时立即失败。
+///
+/// 旧实现要到 profile 对齐阶段才由 pnpm `ERR_PNPM_NO_MATCHING_VERSION` 暴露，
+/// 那时 dsh 已停、本体已装、profile 半对齐。现在把失败点前移到停 dsh 之前，
+/// 失败路径不触碰 dsh、不改 profile。
+pub fn verify_target_installable(
+    channel: Channel,
+    runtime: &SemanticVersion,
+    logger: &Arc<Logger>,
+    cancel: Option<&CancelToken>,
+) -> Result<InstallabilityReport, String> {
+    let profile_name = dshhome::MANAGED_PROFILE;
+    let dir = profile::profile_dir(profile_name).map_err(|e| e.message)?;
+    let manifest_path = dir.join("package.json");
+    let manifest_deps = if manifest_path.exists() {
+        profile::read_manifest(&dir)
+            .map_err(|e| {
+                format!(
+                    "无法读取 profile {profile_name} 的依赖清单（{}），升级已中止：{}",
+                    manifest_path.display(),
+                    e.message
+                )
+            })?
+            .dependencies
+    } else {
+        logger.info(&format!(
+            "profile {profile_name} 尚未创建依赖清单，可安装性校验仅覆盖核心包与运行时本体"
+        ));
+        BTreeMap::new()
+    };
+    let targets = collect_installable_targets(channel, &manifest_deps, runtime);
+    logger.info(&format!(
+        "校验目标版本 {} 可安装性（{} 个包，{} 通道）…",
+        runtime,
+        targets.len(),
+        channel.as_str()
+    ));
+    let registry = crate::core::config::current_npm_registry();
+    let mut checked: Vec<PackageAvailability> = Vec::new();
+    for (package, version) in targets {
+        if let Some(token) = cancel {
+            if token.is_cancelled() {
+                return Err("安装已中断（未完成）".to_string());
+            }
+        }
+        // 进度只换文案不推进度：npm 安装本体从 1% 起算，这里若先推高会造成回退。
+        logger.progress(
+            "install",
+            InstallPhase::Prepare,
+            0,
+            format!("校验目标版本 {version} 可安装性（{package}）…"),
+        );
+        let mut c = command::hidden_cmd("npm");
+        c.args(["view", &format!("{package}@{version}"), "version", "--json"]);
+        if let Some(registry) = &registry {
+            c.arg("--registry").arg(registry);
+        }
+        let outcome = command::run_with_timeout_cancellable(c, Duration::from_secs(30), cancel);
+        let (availability, detail) = match outcome {
+            Ok(out) => {
+                let stdout = crate::core::text::decode(&out.stdout);
+                let stderr = crate::core::text::decode(&out.stderr);
+                let availability =
+                    classify_view_availability(out.status.success(), &stdout, &stderr, false);
+                let detail = match availability {
+                    Availability::Available => {
+                        format!("registry 确认 {package}@{version} 存在")
+                    }
+                    _ => format!(
+                        "registry 报告 {package}@{version} 不可用：{}",
+                        first_line(&stderr)
+                    ),
+                };
+                (availability, detail)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                return Err("安装已中断（未完成）".to_string());
+            }
+            Err(error) => {
+                let timed_out = error.kind() == std::io::ErrorKind::TimedOut;
+                let availability =
+                    classify_view_availability(false, "", &error.to_string(), timed_out);
+                (availability, format!("npm view 执行失败：{error}"))
+            }
+        };
+        logger.info(&format!(
+            "可安装性：{package}@{version} → {}（{}）",
+            availability.as_str(),
+            detail
+        ));
+        checked.push(PackageAvailability {
+            package,
+            version,
+            availability,
+            detail,
+        });
+    }
+    if let Some(item) = checked
+        .iter()
+        .find(|item| item.availability == Availability::Missing)
+    {
+        let message = format!(
+            "目标版本 {} 不可安装：{}@{} 在 registry 不存在（{}）。\n\
+             升级已中止：未停止 dsh、未改动 profile。",
+            runtime, item.package, item.version, item.detail
+        );
+        logger.error(&message);
+        return Err(message);
+    }
+    if let Some(item) = checked
+        .iter()
+        .find(|item| item.availability == Availability::Unqueryable)
+    {
+        let message = format!(
+            "无法确认目标版本 {} 可安装（网络或镜像问题）：{}@{}（{}）。\n\
+             已中止升级：未停止 dsh、未改动 profile。",
+            runtime, item.package, item.version, item.detail
+        );
+        logger.error(&message);
+        return Err(message);
+    }
+    logger.info(&format!(
+        "可安装性校验通过：{} 个包均存在明确发布",
+        checked.len()
+    ));
+    Ok(InstallabilityReport {
+        all_available: true,
+        checked,
+    })
+}
+
 /// 把 profile 的官方依赖对齐到 `runtime`，返回实际改动的包名。
 ///
 /// 走官方通道 `dsh plugin --profile <p> add pkg@ver …`（pnpm 批量），不改 profile
@@ -632,8 +820,9 @@ pub fn realign_profile(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_exact_version, node_satisfies, normalize_runtime_version,
-        official_packages_to_align, parse_triple, Channel, ChannelVersionId, SemanticVersion,
+        classify_view_availability, collect_installable_targets, is_exact_version,
+        node_satisfies, normalize_runtime_version, official_packages_to_align, parse_triple,
+        Availability, Channel, ChannelVersionId, SemanticVersion,
     };
     use std::collections::BTreeMap;
 
@@ -760,5 +949,123 @@ mod tests {
         assert!(SemanticVersion::parse("1.2.3.4").is_err());
         assert!(SemanticVersion::parse("v1.2.3").is_err());
         assert!(SemanticVersion::parse("0.3.0-").is_err());
+    }
+
+    // ---- 5.1 预发布 rc.2 归一化（正例 + 反向哨兵） ----
+
+    #[test]
+    fn test_normalize_github_rc2_is_prefix_free() {
+        let ver = normalize_runtime_version(
+            Channel::Github,
+            &ChannelVersionId::new("dsh-v0.3.0-rc.2"),
+        )
+        .expect("rc.2 tag 必须归一化成功");
+        assert_eq!(ver.as_str(), "0.3.0-rc.2");
+        assert_eq!((ver.major, ver.minor, ver.patch), (0, 3, 0));
+        assert_eq!(ver.pre.as_deref(), Some("rc.2"));
+        // 反向哨兵：归一化结果永不含通道前缀
+        assert!(!ver.as_str().contains("dsh-"));
+    }
+
+    #[test]
+    fn test_normalize_npm_rc2_keeps_semver_as_is() {
+        let ver = normalize_runtime_version(Channel::Npm, &ChannelVersionId::new("0.3.0-rc.2"))
+            .expect("npm 语义版本原样通过");
+        assert_eq!(ver.as_str(), "0.3.0-rc.2");
+        // 反向哨兵：npm 分支不得误剥数字前缀
+        assert!(ver.as_str().starts_with('0'));
+    }
+
+    // ---- 2.5 可安装性校验纯函数（正例 + 反向哨兵） ----
+
+    fn manifest(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, spec)| ((*name).to_string(), (*spec).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_collect_installable_targets_npm_includes_runtime_and_official_exact() {
+        let deps = manifest(&[
+            ("@deepseek-ai/dsh-base", "0.3.0-alpha.1"),
+            ("@deepseek-ai/dsh-other", "0.2.3"),
+            ("@deepseek-ai/dsh-range-only", "^0.3.0"),
+            ("dsh-purge", "link:Y:/dsh-plugin/dsh-purge"),
+            ("dsh-context", "0.93.0"),
+        ]);
+        let runtime = SemanticVersion::parse("0.3.0-rc.2").unwrap();
+        let targets = collect_installable_targets(Channel::Npm, &deps, &runtime);
+        let names: Vec<&str> = targets.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(names.contains(&"@deepseek-ai/dsh"), "npm 通道必须校验运行时本体");
+        assert!(names.contains(&"@deepseek-ai/dsh-base"), "核心包必须校验");
+        assert!(names.contains(&"@deepseek-ai/dsh-web-app"), "核心包必须校验");
+        assert!(names.contains(&"@deepseek-ai/dsh-other"), "manifest 官方精确依赖必须校验");
+        assert!(!names.contains(&"@deepseek-ai/dsh-range-only"), "范围依赖不由启动器改写");
+        assert!(!names.contains(&"dsh-purge"), "link 依赖不校验");
+        assert!(!names.contains(&"dsh-context"), "第三方包不校验");
+        assert!(
+            targets.iter().all(|(_, version)| version == "0.3.0-rc.2"),
+            "所有目标必须使用归一化后的运行时语义版本"
+        );
+    }
+
+    #[test]
+    fn test_collect_installable_targets_github_excludes_runtime_body() {
+        let runtime = SemanticVersion::parse("0.3.0-rc.2").unwrap();
+        let targets = collect_installable_targets(Channel::Github, &BTreeMap::new(), &runtime);
+        let names: Vec<&str> = targets.iter().map(|(name, _)| name.as_str()).collect();
+        // 反向哨兵：GitHub 本体来自源码 tag，不得把 npm 本体当硬前提
+        assert!(!names.contains(&"@deepseek-ai/dsh"));
+        assert!(names.contains(&"@deepseek-ai/dsh-base"));
+        assert!(names.contains(&"@deepseek-ai/dsh-web-app"));
+    }
+
+    #[test]
+    fn test_collect_installable_targets_empty_manifest_keeps_core() {
+        let runtime = SemanticVersion::parse("0.3.0-rc.2").unwrap();
+        let targets = collect_installable_targets(Channel::Npm, &BTreeMap::new(), &runtime);
+        assert!(targets.iter().any(|(name, _)| name == "@deepseek-ai/dsh"));
+        assert!(targets.iter().any(|(name, _)| name == "@deepseek-ai/dsh-base"));
+        assert!(targets.iter().any(|(name, _)| name == "@deepseek-ai/dsh-web-app"));
+    }
+
+    #[test]
+    fn test_classify_view_availability_three_states() {
+        assert_eq!(
+            classify_view_availability(true, "\"0.3.0-rc.2\"\n", "", false),
+            Availability::Available
+        );
+        assert_eq!(
+            classify_view_availability(
+                false,
+                "",
+                "npm error code E404\nNo matching version found",
+                false
+            ),
+            Availability::Missing
+        );
+        assert_eq!(
+            classify_view_availability(false, "", "ETARGET: no such version", false),
+            Availability::Missing
+        );
+        assert_eq!(
+            classify_view_availability(false, "", "", true),
+            Availability::Unqueryable
+        );
+        // 反向哨兵：网络失败不得判「版本不存在」，否则会误导用户
+        assert_eq!(
+            classify_view_availability(false, "", "ECONNREFUSED 127.0.0.1:4873", false),
+            Availability::Unqueryable
+        );
+        // registry 明确回 null / 空 → 版本不存在
+        assert_eq!(
+            classify_view_availability(true, "null", "", false),
+            Availability::Missing
+        );
+        assert_eq!(
+            classify_view_availability(true, "   ", "", false),
+            Availability::Missing
+        );
     }
 }

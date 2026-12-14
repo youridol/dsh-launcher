@@ -161,8 +161,8 @@ dsh-launcher 是 deepseek-harness（`dsh`）的 Windows 桌面启动器与运行
 | GitHub 通道安装后必须无条件跟随一次 `dsh plugin install` 收敛；插件声明了 `dsh.bundle` 却未被对账进 `dsh.profile.bundles` 时必须重试收敛，仍不生效则回滚 | `core/github.rs`、`core/plugin/mod.rs` |
 | 安装取消只有一套原语：全局单槽位 + 取消令牌 + RAII 释放；任何长任务（npm/pnpm/git/dsh）都必须接受令牌，置位后 200ms 内杀进程树并返回 `cancelled`，不得只在界面置灰 | `core/install_task.rs`、`core/stream.rs`、`core/command.rs` |
 | git 认证头的唯一实现（`basic` + `x-access-token` base64），且认证被拒必须自动匿名重试一次；Token 形态判定只有一份 | `core/github.rs::git_auth_header_for`、`core/config.rs::looks_like_github_token` |
-| 版本口径与运行时对齐只有一份实现：通道标识归一化（`dsh-v…`→语义版本）、Node 三态闸门、官方包对齐、收敛、三方校验（manifest 声明==运行时 && 已装==声明）全部落此处；任何通道安装后必须走完且任一步失败即停；启动失败诊断分类唯一实现在 `core/process.rs::diagnose_boot_failure` | `core/runtime_install.rs`、`core/process.rs` |
-| 安装顺序固定：**先 Node 闸门，后停 dsh**。装不了的版本不得先把用户正在用的 dsh 停掉 | `commands/version.rs::run_install` |
+| 版本口径与运行时对齐只有一份实现：通道标识归一化（`dsh-v…`→语义版本）、Node 三态闸门、可安装性前置校验、官方包对齐、收敛、三方校验（manifest 声明==运行时 && 已装==声明）全部落此处；任何通道安装后必须走完且任一步失败即停；语义版本解析/前缀剥离/比较唯一实现在 `core/semver.rs`（`runtime_install` 重导出、`github` 排序委托）；启动失败诊断分类唯一实现在 `core/process.rs::diagnose_boot_failure` | `core/runtime_install.rs`、`core/semver.rs`、`core/process.rs` |
+| 安装顺序固定：**先 Node 闸门 + 可安装性前置校验，后停 dsh**。装不了或查不到目标版本的安装不得先把用户正在用的 dsh 停掉 | `commands/version.rs::run_install` |
 | Node 归属与「用哪一份 node」只有一份判定（内置副本优先）；**外部安装的 Node 一律不得删除**，拒绝必须发生在停 dsh 之前 | `core/toolchain.rs::{NodeOwner,node_owner,plan_uninstall_node,choose_node_exe,effective_node_exe}` |
 
 **插件启停必须实现两条通道**，按行可寻址性选择（ADR-0005 D3 / D3b）：

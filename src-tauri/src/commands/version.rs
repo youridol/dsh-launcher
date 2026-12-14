@@ -167,9 +167,15 @@ pub fn cancel_install(state: State<'_, AppState>) -> bool {
 /// 顺序固定，每一步失败都有明确归属：
 /// 0. **归一化**：通道标识 → 语义版本（后续比较/查询/对齐只用语义版本）
 /// 1. **Node 引擎闸门**：不满足直接失败，且发生在停止 dsh 之前
-/// 2. 安装本体（npm / GitHub），全程可中断
-/// 3. profile 官方插件对齐 → 收敛 → 三方校验（**任一步失败即停，不降级**）
-/// 4. 广播版本变更
+/// 2. **可安装性前置校验**：目标版本在 registry 不存在 / 无法确认时直接失败，
+///    同样发生在停止 dsh 之前（前置校验失败路径不触碰 dsh、不改 profile）
+/// 3. **取消检查**：用户已取消则走独立终态，不广播
+/// 4. **优雅停止 dsh**
+/// 5. 安装本体（npm / GitHub），全程可中断
+/// 6. profile 官方插件对齐
+/// 7. 收敛 profile
+/// 8. 三方校验（**任一步失败即停，不降级**）
+/// 9. 广播版本变更
 fn run_install(
     app: &tauri::AppHandle,
     logger: &Arc<crate::core::logging::Logger>,
@@ -192,19 +198,34 @@ fn run_install(
         EngineGate::Unverified { .. } => {}
         EngineGate::Satisfied { .. } => {}
     }
+
+    // 2. 可安装性前置校验：在停 dsh、改 profile 之前确认目标版本在 registry
+    //    真实可安装。旧实现要到对齐阶段才由 pnpm 报
+    //    `ERR_PNPM_NO_MATCHING_VERSION`，那时 dsh 已停、本体已装、profile 半对齐。
+    if let Err(error) =
+        runtime_install::verify_target_installable(channel_enum, &runtime, logger, Some(cancel))
+    {
+        if cancel.is_cancelled() {
+            logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
+            return Err("安装已中断（未完成）".to_string());
+        }
+        logger.error(&format!("目标版本可安装性校验失败，未停止 dsh：{error}"));
+        return Err(error);
+    }
+
     if cancel.is_cancelled() {
         logger.progress(channel, crate::core::events::InstallPhase::Cancelled, 0, "安装已中断");
         return Err("安装已中断（未完成）".to_string());
     }
 
-    // 2. 切换通道前统一优雅停止 dsh（ADR-0002：卸载/替换前必须停止，避免运行中
+    // 4. 切换通道前统一优雅停止 dsh（ADR-0002：卸载/替换前必须停止，避免运行中
     //    占用安装目录/全局包导致删除失败；装完由用户重新启动）
     logger.info("切换通道安装前尝试停止 dsh（若有运行）…");
     if let Err(e) = process.stop() {
         logger.warn(&format!("停止 dsh 失败（继续安装）: {e}"));
     }
 
-    // 3. 安装本体（原始通道标识用于安装定位：GitHub tag 必须原样作 --branch）
+    // 5. 安装本体（原始通道标识用于安装定位：GitHub tag 必须原样作 --branch）
     let result = match channel_enum {
         Channel::Npm => {
             // 先卸载对侧 GitHub 通道（若有），再装 npm

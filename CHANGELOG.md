@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.9.27] - 2026-12-14
+
+### 变更（修复升级 dsh-v0.3.0-rc.2：停 dsh 前可安装性校验与版本口径单一来源）
+
+- **失败点前移**：`run_install` 在 Node 闸门之后、停止 dsh 之前新增 `verify_target_installable`。此前目标版本不可装时要等到 profile 对齐阶段才由 pnpm `ERR_PNPM_NO_MATCHING_VERSION` 暴露，此时 dsh 已停、本体已装、profile 半对齐；现在失败发生在停 dsh 之前，不触碰 dsh、不改 profile。
+- **责任类别区分**：新增 `Availability` / `PackageAvailability` / `InstallabilityReport`，把「registry 明确不存在」与「网络/镜像问题无法确认」分开报告；`npm view` 单次 30 秒上界且可被用户取消（返回 `cancelled` 终态，不广播）。
+- **版本口径单一来源**：新增 `core/semver.rs`，收敛严格解析、多层通道前缀剥离（`dsh-v1.0.0 → 1.0.0`，修复 major 丢失）、预发布数值比较（`rc.9 < rc.10`）与降序容错入口；`runtime_install` 重导出 `SemanticVersion`，`github::cmp_semver_desc` 委托同一内核；`+build` 元信息不再参与比较。
+- **通道差异化**：npm 通道把 `@deepseek-ai/dsh` 与官方插件包都作硬前提；GitHub 通道本体来自源码 tag，只硬校验插件包，避免合法源码安装被 npm 存在性误拦。
+- **测试**：新增 rc.2 归一化、rc 数值排序、`dsh-v` 双前缀 major、`+build` 判等、可安装性三态与通道差异、编排次序守卫、启动诊断 rc.2 样本与运行时噪声不误判等用例；真实网络探针确认 `0.3.0-rc.2` 已发布到 `@deepseek-ai/dsh` 与两个核心包。
+
+## [0.9.26] - 2026-12-14
+
+### 变更（合并版本管理与工具链的刷新按钮）
+
+- **合并刷新入口**：删除「工具链」标题旁的重复圆形刷新按钮，保留「版本管理」标题右上角单一按钮；一次点击并发刷新「已安装版本 + 安装路径」与「工具链检测 + 上游最新版」。
+- **实现**：`ToolchainPanel` 改为 `forwardRef` + `useImperativeHandle` 暴露 `refreshAll`（重新检测 + 强制拉取最新版）；`VersionPanel` 顶部按钮改调 `handleRefreshAll`，`title` / `aria-label` 改为「刷新安装状态与工具链」。
+- **文案**：UAC 提示同步改为「点击右上角刷新按钮重新检测状态」。
+
 ## [0.9.25] - 2026-12-13
 
 ### 变更（面向智能体文本审计：机制化与文档精简）

@@ -894,7 +894,7 @@ fn all_operations_report_restarted_false() {
 }
 
 #[test]
-fn reload_ignores_legacy_patchReload_and_follows_hmr() {
+fn reload_ignores_legacy_patch_reload_and_follows_hmr() {
     // 官方 0.2.3-alpha.4 源码已无 `patchReload` 字段（全仓 0 引用）；生效方式只由
     // composed 配置里的 `@deepseek-ai/dsh-hmr` 行决定。fixture 的 fake dump 含该行 →
     // 即便 profile.json 写了 legacy 的 `patchReload: "startup"`，也应判为就地热应用。

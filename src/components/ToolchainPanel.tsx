@@ -1,7 +1,7 @@
 // 工具链面板：Node.js / Git / Python 三条六槽版本行 + pnpm 依赖区。
 // 版面由 `index.css` 的 `.tc-*` 列定义单源驱动：单一左基准、单一右缘、12px 区块阶梯。
 // v0.9.23：网格列对齐、容器查询三档、文案精简；功能语义（三态/校验/卸载/取消/异常）不变。
-import { useCallback, useEffect, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useState, type ForwardedRef } from "react";
 import { useTauriEvent, useRefreshOnEvent } from "@/hooks/useTauriEvent";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -31,7 +31,7 @@ import {
 import { listenProgress, type InstallProgress } from "@/lib/install";
 import type { ToolchainName } from "@/lib/toolchain-version";
 import { toast } from "sonner";
-import { PackageCheck, RefreshCw, Trash2, Download } from "lucide-react";
+import { PackageCheck, Trash2, Download } from "lucide-react";
 
 // 版本行顺序与标题（npm 已移除：随 Node 提供）
 const VERSION_ROWS: { name: ToolchainName; title: string }[] = [
@@ -57,7 +57,7 @@ const DEP_STATE_META: Record<
 };
 
 // Git/Python 为 UAC 异步安装（Rust 端 Start-Process 立即返回），需提示用户完成 UAC 后生效
-const UAC_HINT = "安装程序已启动：请在 UAC 弹窗中确认，完成后点击“重新检测”刷新状态";
+const UAC_HINT = "安装程序已启动：请在 UAC 弹窗中确认，完成后点击右上角刷新按钮重新检测状态";
 
 /** 布局回归夹具数据（仅 `?tc-fixture` 使用；生产不传，行为零变化） */
 export interface ToolchainStaticData {
@@ -100,11 +100,15 @@ function ToolchainRowSkeleton({ title }: { title: string }) {
   );
 }
 
-export default function ToolchainPanel({
-  staticData,
-}: {
-  staticData?: ToolchainStaticData;
-} = {}) {
+export interface ToolchainPanelHandle {
+  /** 父级统一刷新入口：重新检测工具链并强制拉取上游最新版本 */
+  refreshAll: () => Promise<void>;
+}
+
+function ToolchainPanelImpl(
+  { staticData }: { staticData?: ToolchainStaticData },
+  ref: ForwardedRef<ToolchainPanelHandle>,
+) {
   const [items, setItems] = useState<ToolchainItem[]>(staticData?.items ?? []);
   const [latestMap, setLatestMap] = useState<Record<string, LatestInfo>>(() => {
     const map: Record<string, LatestInfo> = {};
@@ -307,6 +311,17 @@ export default function ToolchainPanel({
   const pnpmItem = items.find((it) => it.name === "pnpm");
   const pnpmState = pnpmItem ? (DEP_STATE_META[pnpmItem.state] ?? DEP_STATE_META.missing) : null;
 
+  // 统一刷新入口：暴露给父级（VersionPanel 顶部按钮同时刷新安装状态与工具链）
+  useImperativeHandle(
+    ref,
+    () => ({
+      refreshAll: async () => {
+        await Promise.allSettled([refresh(), loadLatest(true)]);
+      },
+    }),
+    [refresh, loadLatest],
+  );
+
   return (
     <div className="tc-panel">
       <div className="tc-shell">
@@ -314,18 +329,6 @@ export default function ToolchainPanel({
         <div className="tc-head-bar" data-tc-block="head">
           <div className="tc-brand">
             <span className="tc-title-text">工具链</span>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              onClick={() => {
-                refresh();
-                loadLatest(true);
-              }}
-              title="重新检测"
-              aria-label="重新检测工具链"
-            >
-              <RefreshCw className="size-3" />
-            </Button>
           </div>
           <div className="tc-batch">
             <Button
@@ -474,3 +477,6 @@ export default function ToolchainPanel({
     </div>
   );
 }
+
+const ToolchainPanel = forwardRef(ToolchainPanelImpl);
+export default ToolchainPanel;

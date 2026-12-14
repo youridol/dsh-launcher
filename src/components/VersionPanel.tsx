@@ -33,7 +33,7 @@ import {
 } from "@/lib/install";
 import { toast } from "sonner";
 import { Package, RefreshCw, Loader2, Square } from "lucide-react";
-import ToolchainPanel from "@/components/ToolchainPanel";
+import ToolchainPanel, { type ToolchainPanelHandle } from "@/components/ToolchainPanel";
 import { cn } from "@/lib/utils";
 
 /** 当前展示的通道 Tab（默认 GitHub） */
@@ -112,6 +112,30 @@ export default function VersionPanel() {
     } catch (e) {
       console.error("刷新安装状态失败", e);
       toast.error(`刷新安装状态失败: ${e}`);
+    } finally {
+      setRefreshingInstalled(false);
+    }
+  }, []);
+
+  // 工具链面板句柄：顶部统一刷新按钮同时刷新安装状态与工具链
+  const toolchainRef = useRef<ToolchainPanelHandle>(null);
+
+  /** 顶部单一刷新入口：并发刷新安装状态、安装路径与工具链检测/最新版 */
+  const handleRefreshAll = useCallback(async () => {
+    setRefreshingInstalled(true);
+    try {
+      await Promise.allSettled([
+        (async () => {
+          const [inst, paths] = await Promise.allSettled([
+            getInstalledVersion(),
+            getInstallPaths(),
+          ]);
+          if (inst.status === "fulfilled") setInstalled(inst.value);
+          else setInstalled(null);
+          if (paths.status === "fulfilled") setPaths(paths.value);
+        })(),
+        toolchainRef.current?.refreshAll(),
+      ]);
     } finally {
       setRefreshingInstalled(false);
     }
@@ -259,9 +283,9 @@ export default function VersionPanel() {
               variant="ghost"
               size="icon-sm"
               disabled={refreshingInstalled}
-              onClick={refreshInstalled}
-              title="刷新安装状态"
-              aria-label="刷新安装状态"
+              onClick={handleRefreshAll}
+              title="刷新安装状态与工具链"
+              aria-label="刷新安装状态与工具链"
             >
               <RefreshCw className={refreshingInstalled ? "animate-spin" : ""} />
             </Button>
@@ -429,7 +453,7 @@ export default function VersionPanel() {
         {/* 分割线 + 工具链（从左侧边栏移入：位于版本列表底部） */}
         <Separator className="my-1" />
         <div className="shrink-0">
-          <ToolchainPanel />
+          <ToolchainPanel ref={toolchainRef} />
         </div>
       </CardContent>
     </Card>

@@ -56,7 +56,8 @@ src-tauri/src/
     ├── dshhome.rs        #   **唯一** DSH_HOME / agentsHome 解析实现 + 官方扫描根常量集中处
     ├── github.rs         #   GitHub 通道：tag 查询、clone/build、全局 shim、dsh 归属探测
     ├── install_task.rs   #   安装取消原语：全局单槽位 + 取消令牌（置位即杀进程树）+ RAII 释放
-    ├── runtime_install.rs #  版本口径唯一实现：归一化 / Node 三态闸门 / 官方包对齐 / 收敛 / 三方校验 / 幂等重装
+    ├── runtime_install.rs #  版本口径唯一实现：归一化 / Node 三态闸门 / 可安装性前置校验 / 官方包对齐 / 收敛 / 三方校验 / 幂等重装
+    ├── semver.rs         #   语义版本唯一实现：严格解析 / 多层通道前缀剥离（dsh-v）/ 预发布数值比较 / 降序容错入口
     ├── toolchain.rs      #   工具链下载/解压/安装/卸载（Node/Git/Python，版本参数化 + normalize/validate 校验）
     ├── toolchain_latest.rs #  Node/Git/Python 上游最新版本查询（并行 + 10 分钟缓存 + 失败回退常量）
     ├── tray.rs           #   系统托盘与窗口关闭/最小化行为

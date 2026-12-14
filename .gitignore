@@ -26,12 +26,19 @@ dist-ssr
 # dsh-launcher 构建产物
 dist-bundles
 src-tauri/target
+# 发布产物：安装包与便携包（随版本发布上传，不入库）
+dsh-launcher_*.exe
+dsh-launcher_*.zip
 
 # TypeScript build info (tsc -b / project refs)
 *.tsbuildinfo
 
 # 本地记忆工具状态（非源码）
 .mnemon
+
+# IDE / 安全扫描工具本地配置（非源码）
+.arts/
+.security/
 
 # 本任务临时构建日志与脚本（非源码）
 .tmp/

@@ -238,3 +238,213 @@ fn 启动诊断_无缓存时返回_none() {
     let manager = ProcessManager::new(logger());
     assert!(manager.last_boot_diagnosis().is_none());
 }
+// ---- 单一来源对账（spec 4.4.1 / 8.1-3） ----
+
+/// 读取 `commands/version.rs` 源码（编排次序守卫用；只断言符号次序，不引用行号）。
+fn version_source() -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/version.rs"),
+    )
+    .expect("读取 commands/version.rs 失败")
+}
+
+#[test]
+fn 口径对账_semantic_version_与列表排序必须一致() {
+    use dsh_launcher_lib::core::{github, semver};
+
+    let samples = [
+        "0.3.0-rc.2",
+        "0.3.0-rc.10",
+        "0.3.0-alpha.1",
+        "1.2.3+build",
+        "dsh-v1.0.0",
+        "dsh-v0.9.0",
+    ];
+    for left in samples {
+        for right in samples {
+            let parsed_left =
+                SemanticVersion::parse(semver::strip_channel_prefix(left)).unwrap();
+            let parsed_right =
+                SemanticVersion::parse(semver::strip_channel_prefix(right)).unwrap();
+            // 列表排序是降序：语义升序取反必须与 cmp_semver_desc 完全一致
+            let expected = parsed_left.cmp(&parsed_right).reverse();
+            assert_eq!(
+                github::cmp_semver_desc(left, right),
+                expected,
+                "两套口径对 {left} / {right} 结论不一致"
+            );
+        }
+    }
+    // 反向哨兵：rc 数值排序（字典序会得出 rc.9 > rc.10）
+    assert_eq!(
+        github::cmp_semver_desc("0.3.0-rc.10", "0.3.0-rc.9"),
+        std::cmp::Ordering::Less,
+        "rc.10 必须排在 rc.9 之前"
+    );
+    // 反向哨兵：build 元信息不参与比较
+    assert_eq!(
+        github::cmp_semver_desc("1.2.3+build", "1.2.3"),
+        std::cmp::Ordering::Equal
+    );
+}
+
+// ---- 编排次序守卫（spec 8.1-4 / 8.1-6 / 8.1-8 / 8.1-9） ----
+
+#[test]
+fn 编排守卫_可安装性校验必须早于停止_dsh() {
+    let source = version_source();
+    let gate = source
+        .find("check_node_engine")
+        .expect("必须调用 Node 闸门");
+    let verify = source
+        .find("verify_target_installable")
+        .expect("必须调用可安装性前置校验");
+    let stop = source
+        .find("process.stop()")
+        .expect("安装前必须仍然停止 dsh");
+    assert!(gate < verify, "Node 闸门必须先于可安装性校验");
+    assert!(
+        verify < stop,
+        "可安装性校验必须早于停止 dsh：目标版本不可装时不得先停用户的 dsh"
+    );
+    // 反向哨兵：`process.stop()` 不应只剩一处孤立调用（run_install 与 uninstall 各需一处）
+    assert!(
+        source.matches("process.stop()").count() >= 2,
+        "process.stop() 的调用点不应退化为孤立单例"
+    );
+}
+
+#[test]
+fn 编排守卫_对齐收敛三方校验必须早于广播() {
+    let source = version_source();
+    let align = source
+        .find("align_profile_official_packages")
+        .expect("必须对齐 profile 官方插件");
+    let converge = source.find("converge_profile").expect("必须收敛 profile");
+    let verify = source.find("verify_alignment").expect("必须三方校验");
+    let emit = source
+        .find("emit_version_changed")
+        .expect("成功后必须广播版本变更");
+    assert!(align < converge, "对齐必须先于收敛");
+    assert!(converge < verify, "收敛必须先于三方校验");
+    assert!(verify < emit, "三方校验必须先于广播（失败不得广播）");
+}
+
+#[test]
+fn 编排守卫_取消终态必须早于广播() {
+    let source = version_source();
+    let emit = source
+        .find("emit_version_changed")
+        .expect("成功后必须广播版本变更");
+    let literal = "InstallPhase::Cancelled";
+    let mut positions = Vec::new();
+    let mut offset = 0;
+    while let Some(index) = source[offset..].find(literal) {
+        positions.push(offset + index);
+        offset += index + literal.len();
+    }
+    assert!(!positions.is_empty(), "必须存在取消终态分支");
+    assert!(
+        positions.iter().all(|position| *position < emit),
+        "取消终态不得发生在广播之后"
+    );
+}
+
+#[test]
+fn 守卫_未校验不得被说成检查通过() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/core/runtime_install.rs"),
+    )
+    .expect("读取 core/runtime_install.rs 失败");
+    let lines: Vec<&str> = source.lines().collect();
+    let mut checked = 0;
+    for (index, line) in lines.iter().enumerate() {
+        if !line.contains("return EngineGate::Unverified") {
+            continue;
+        }
+        let start = index.saturating_sub(6);
+        let window = lines[start..=index].join("\n");
+        assert!(
+            window.contains("未校验"),
+            "Unverified 分支的 reason 必须显式写「未校验」：{window}"
+        );
+        assert!(
+            !window.contains("检查通过"),
+            "Unverified 分支不得说「检查通过」：{window}"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= 2,
+        "必须存在两个 Unverified 分支（engines 不可得 / 本机 Node 不可得）"
+    );
+}
+
+// ---- 三方校验 rc.2（spec 8.1-7） ----
+
+#[test]
+fn 三方校验_rc2_运行时不一致必须失败且改回后通过() {
+    let home = Home::new("rc2-mismatch");
+    home.write_manifest(&[
+        ("@deepseek-ai/dsh-base", "0.3.0-alpha.1"),
+        ("@deepseek-ai/dsh-web-app", "0.3.0-alpha.1"),
+    ]);
+    home.write_installed("@deepseek-ai/dsh-base", "0.3.0-alpha.1");
+    home.write_installed("@deepseek-ai/dsh-web-app", "0.3.0-alpha.1");
+
+    let runtime = SemanticVersion::parse("0.3.0-rc.2").unwrap();
+    let error = verify_alignment(&runtime, &logger())
+        .expect_err("manifest 与已装同为 alpha.1、运行时为 rc.2 必须失败");
+    assert!(error.contains("0.3.0-rc.2"), "错误必须含运行时版本: {error}");
+    assert!(error.contains("0.3.0-alpha.1"), "错误必须含声明版本: {error}");
+
+    // 反向哨兵：同一 profile 只把运行时改回 alpha.1 → 必须通过（失败来自运行时维度）
+    let fixed = SemanticVersion::parse("0.3.0-alpha.1").unwrap();
+    let report = verify_alignment(&fixed, &logger()).expect("三方一致必须通过");
+    assert!(report.consistent);
+}
+
+// ---- 启动诊断 rc.2 与运行时噪声（spec 8.1-10 / 8.1-11） ----
+
+const RC2_STDERR: &str = r#"dsh: disabling profile plugin row "web-runtime": Plugin @deepseek-ai/dsh-web-app@0.3.0-alpha.1 is incompatible with dsh 0.3.0-rc.2: requirements {"@deepseek-ai/dsh-shell-env":"0.3.0-alpha.1"}. Running it may cause crashes or data loss.
+Plugins waiting for services (4):
+  session-auto-resume     sessionController
+  connection (required)   webStartup
+dsh: startup failed: 2 required plugins did not activate
+"#;
+
+#[test]
+fn 诊断_rc2_样本归类为版本不一致() {
+    let runtime = SemanticVersion::parse("0.3.0-rc.2").unwrap();
+    match diagnose_boot_failure(RC2_STDERR, Some(&runtime)) {
+        BootDiagnosis::VersionMismatch {
+            runtime: got,
+            pending,
+            ..
+        } => {
+            assert_eq!(got.as_deref(), Some("0.3.0-rc.2"));
+            assert_eq!(pending, 2, "必须从汇总行解析必需插件数量");
+        }
+        other => panic!("rc.2 现场样本必须归类为版本不一致，实际 {other:?}"),
+    }
+    // 反向哨兵：等待服务列表里的插件名不参与归类
+    let unrelated = RC2_STDERR.replace("session-auto-resume", "totally-unrelated-plugin");
+    assert!(matches!(
+        diagnose_boot_failure(&unrelated, Some(&runtime)),
+        BootDiagnosis::VersionMismatch { .. }
+    ));
+}
+
+#[test]
+fn 诊断_运行时噪声不得误判为版本问题() {
+    let noise = r#"cua-driver v0.73.7 is available (you have v0.33.4).
+connect ENOENT \\.\pipe\tmp\tauri-mcp.sock
+Socket connection closed
+Reconnection failed: Error: connect ENOENT \\.\pipe\tmp\tauri-mcp.sock
+"#;
+    assert_eq!(
+        diagnose_boot_failure(noise, None),
+        BootDiagnosis::Unknown,
+        "运行时噪声（驱动升级提示 / MCP 管道重连失败）不是版本不一致"
+    );
+}
